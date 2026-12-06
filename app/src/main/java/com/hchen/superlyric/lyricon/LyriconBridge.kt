@@ -15,7 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
-import android.util.Log
+import com.hchen.hooktool.log.XposedLog
 import androidx.core.content.ContextCompat
 import com.hchen.superlyric.BuildConfig
 import com.hchen.superlyric.reload.ReloadResources
@@ -53,6 +53,7 @@ object LyriconBridge {
     private var providerRetryCount = 0
     private var inputVersion = 0L
     private var manager: MediaSessionManager? = null
+    private var observingSessions = false
     private var controller: MediaController? = null
     private var callback: MediaController.Callback? = null
     private val retry = Runnable { register() }
@@ -71,14 +72,14 @@ object LyriconBridge {
         bindController()
         if (screenOn) lastPlayback?.let { source.player.setPlaybackState(it) }
         else source.player.setPlaybackState(false)
-        Log.i(TAG, "Output connected: $publisher")
+        XposedLog.logI(TAG, "Output connected: $publisher")
     } } }
 
     private fun reconnect(source: LyriconProvider) { handler.post { safely {
         if (source !== provider || !screenOn) return@safely
         handler.removeCallbacks(providerRetry)
         handler.postDelayed(providerRetry, retryDelay(providerRetryCount++))
-        Log.w(TAG, "Output reconnect scheduled: $publisher")
+        XposedLog.logW(TAG, "Output reconnect scheduled: $publisher")
     } } }
     private val listener = object : LyricListener {
         override fun onLyric(view: LyricView) { if (retiring) return; handler.post { safely {
@@ -88,12 +89,7 @@ object LyriconBridge {
         override fun onStop(stop: Stop) { if (retiring) return; handler.post { safely {
             inputVersion++
             if (stop.publisher == null || stop.publisher == publisher) {
-                unbindController()
-                cachedSong = null
-                cachedLyric = null
-                lastPlayback = null
-                provider?.player?.setPlaybackState(false)
-                provider?.player?.setSong(null)
+                clearSong()
             }
         } } }
     }
@@ -110,17 +106,17 @@ object LyriconBridge {
                     handler.removeCallbacks(providerRetry)
                     provider?.player?.setPlaybackState(false)
                     unbindController()
-                    manager?.removeOnActiveSessionsChangedListener(sessions)
+                    stopObservingSessions()
                     worker.execute { runCatching { SuperLyric.receiver().unregister(listener) }
-                        .onFailure { Log.w(TAG, "Receiver detach failed", it) } }
+                        .onFailure { XposedLog.logW(TAG, "Receiver detach failed", it) } }
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     screenOn = true
                     retryCount = 0
                     providerRetryCount = 0
-                    provider?.register()
-                    manager?.addOnActiveSessionsChangedListener(sessions, null, handler)
                     register()
+                    observeSessions()
+                    provider?.register()
                 }
                 CENTRAL_BOOT -> {
                     cachedSong?.let { song ->
@@ -142,7 +138,7 @@ object LyriconBridge {
                         SuperLyric.receiver().unregister(listener)
                         com.hchen.superlyric.reload.SdkWorkers.resetTransport()
                     }
-                        .onFailure { Log.w(TAG, "Transport reset failed", it) } }
+                        .onFailure { XposedLog.logW(TAG, "Transport reset failed", it) } }
                     retryCount = 0; register()
                 }
             }
@@ -151,40 +147,64 @@ object LyriconBridge {
 
     @JvmStatic fun start(context: Context) { handler.post { safely {
         if (app != null) return@safely
-        app = context.applicationContext
-        manager = app?.getSystemService(MediaSessionManager::class.java)
-        screenOn = app?.getSystemService(PowerManager::class.java)?.isInteractive == true
-        ContextCompat.registerReceiver(app!!, broadcasts, IntentFilter().apply {
+        val application = context.applicationContext ?: context
+        manager = application.getSystemService(MediaSessionManager::class.java)
+        screenOn = application.getSystemService(PowerManager::class.java)?.isInteractive != false
+        ContextCompat.registerReceiver(application, broadcasts, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON); addAction(Intent.ACTION_SCREEN_OFF)
             addAction(CENTRAL_BOOT); addAction(SERVICE_READY)
             addAction(Intent.ACTION_USER_UNLOCKED)
         }, ContextCompat.RECEIVER_EXPORTED)
+        app = application
         broadcastRegistered = true
+        XposedLog.logI(TAG, "SystemUI bridge started (interactive=$screenOn)")
         if (screenOn) {
-            manager?.addOnActiveSessionsChangedListener(sessions, null, handler)
             register()
+            observeSessions()
         }
     } } }
+
+    private fun observeSessions() {
+        val media = manager ?: return
+        if (observingSessions) return
+        try {
+            media.addOnActiveSessionsChangedListener(sessions, null, handler)
+            observingSessions = true
+        } catch (error: SecurityException) {
+            XposedLog.logW(TAG, "SystemUI media sessions unavailable; using the service clock", error)
+            manager = null
+        }
+    }
+
+    private fun stopObservingSessions() {
+        if (!observingSessions) return
+        observingSessions = false
+        manager?.removeOnActiveSessionsChangedListener(sessions)
+    }
 
     private fun register() {
         handler.removeCallbacks(retry)
         if (retiring || !screenOn) return
         val version = inputVersion
         worker.execute {
-            val registered = runCatching { SuperLyric.receiver().register(listener) == Receiver.RegisterResult.OK }
-                .getOrDefault(false)
-            val latest = if (registered) runCatching { SuperLyric.receiver().latest() }.getOrNull() else null
+            val result = runCatching { SuperLyric.receiver().register(listener) }
+                .onFailure { XposedLog.logW(TAG, "SuperLyric subscription failed", it) }.getOrNull()
+            val registered = result == Receiver.RegisterResult.OK
+            val snapshot = if (registered) runCatching { SuperLyric.receiver().latest() } else null
             handler.post { safely {
                 if (!screenOn) return@safely
                 if (registered) {
                     retryCount = 0
                     if (inputVersion == version) {
-                        if (latest != null) receive(latest)
-                        else provider?.player?.setPlaybackState(false)
+                        snapshot?.onSuccess { latest ->
+                            if (latest != null) receive(latest) else clearSong()
+                        }?.onFailure { XposedLog.logW(TAG, "Failed to read the current lyric", it) }
                     }
                 } else {
                     handler.postDelayed(retry, retryDelay(retryCount++))
-                    Log.w(TAG, "Input unavailable; retry scheduled")
+                    if (retryCount == 1 || retryCount == 6) {
+                        XposedLog.logW(TAG, "SuperLyric input unavailable ($result); retry scheduled")
+                    }
                 }
             } }
         }
@@ -241,7 +261,7 @@ object LyriconBridge {
     }
 
     private fun bindController() {
-        if (!screenOn || cachedLyric == null) return
+        if (!screenOn || cachedLyric == null || !observingSessions) return
         val candidates = manager?.getActiveSessions(null).orEmpty().filter { it.packageName == publisher }
         val next = candidates.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
             ?: candidates.firstOrNull()
@@ -269,6 +289,16 @@ object LyriconBridge {
         if (screenOn) provider?.player?.setPlaybackState(state)
     }
 
+    private fun clearSong() {
+        unbindController()
+        if (cachedLyric == null && cachedSong == null) return
+        cachedSong = null
+        cachedLyric = null
+        lastPlayback = null
+        provider?.player?.setPlaybackState(false)
+        provider?.player?.setSong(null)
+    }
+
     private fun releaseProvider() {
         unbindController()
         handler.removeCallbacks(providerRetry)
@@ -292,7 +322,7 @@ object LyriconBridge {
             handler.removeCallbacksAndMessages(null)
             if (broadcastRegistered) app?.unregisterReceiver(broadcasts)
             broadcastRegistered = false
-            manager?.removeOnActiveSessionsChangedListener(sessions)
+            stopObservingSessions()
             releaseProvider()
             ProviderWorkers.unregisterBootReceiver(app)
             app = null
@@ -304,7 +334,7 @@ object LyriconBridge {
 
     private inline fun safely(action: () -> Unit) {
         if (retiring) return
-        try { action() } catch (error: Exception) { Log.e(TAG, "Bridge operation failed", error) }
+        try { action() } catch (error: Exception) { XposedLog.logE(TAG, "Bridge operation failed", error) }
     }
 
     internal fun retryDelay(attempt: Int): Long = 1_000L shl attempt.coerceIn(0, 5)

@@ -19,9 +19,9 @@
 package com.hchen.hooktool;
 
 import android.app.Application;
+import android.app.Instrumentation;
 import android.content.Context;
 import android.os.Bundle;
-import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -70,8 +70,6 @@ import io.github.libxposed.api.XposedModuleInterface;
  * Source: https://github.com/HChenX/HookTool/blob/master/tool/src/main/java/com/hchen/hooktool/ModuleEntrance.java
  */
 public abstract class ReloadModuleEntrance extends XposedModule {
-    // 标记当前包是否应被跳过处理
-    private volatile boolean shouldSkip = false;
     private volatile String processName = "";
     // 当前正在处理的目标包名，供热重载允许/拒绝策略使用
     private volatile String currentPackageName = "";
@@ -255,16 +253,7 @@ public abstract class ReloadModuleEntrance extends XposedModule {
      */
     @Override
     public final void onPackageLoaded(@NonNull PackageLoadedParam param) {
-        String[] ignored = ignorePackages();
-        if (ignored.length > 0) {
-            shouldSkip = Arrays.stream(ignored).anyMatch(
-                p -> TextUtils.equals(p, param.getPackageName())
-            );
-        } else {
-            shouldSkip = false;
-        }
-
-        if (shouldSkip) {
+        if (isIgnoredPackage(param.getPackageName())) {
             return;
         }
 
@@ -277,7 +266,7 @@ public abstract class ReloadModuleEntrance extends XposedModule {
      */
     @Override
     public final void onPackageReady(@NonNull PackageReadyParam param) {
-        if (shouldSkip) {
+        if (isIgnoredPackage(param.getPackageName())) {
             return;
         }
 
@@ -400,6 +389,27 @@ public abstract class ReloadModuleEntrance extends XposedModule {
     private volatile HookHandle handle;
 
     private void hookApplication(@NonNull PackageLoadedParam param) {
+        if (isSystemUiMainProcess(param.getPackageName(), processName)) {
+            if (handle != null) return;
+            try {
+                handle = CoreTool.hookMethod(
+                    Instrumentation.class, "callApplicationOnCreate", Application.class,
+                    new AbsHook() {
+                        @Override
+                        public void after() {
+                            if (getArg(0) instanceof Application application
+                                    && isSystemUiMainProcess(application.getPackageName(), processName)) {
+                                handleApplicationCreated(application);
+                            }
+                        }
+                    }
+                );
+                XposedLog.logI("SuperLyric-Lyricon", "Waiting for SystemUI Application.onCreate");
+            } catch (Throwable error) {
+                XposedLog.logE("SuperLyric-Lyricon", "Failed to observe SystemUI Application.onCreate", error);
+            }
+            return;
+        }
         if (param.isFirstPackage()) {
             // A first package also owns Application.attach in :QQPlayerService and other
             // named subprocesses. Its package name is not the full process name.
@@ -428,5 +438,12 @@ public abstract class ReloadModuleEntrance extends XposedModule {
                 }
             }
         }
+    }
+    private boolean isIgnoredPackage(String packageName) {
+        return Arrays.asList(ignorePackages()).contains(packageName);
+    }
+
+    private static boolean isSystemUiMainProcess(String packageName, String processName) {
+        return "com.android.systemui".equals(packageName) && packageName.equals(processName);
     }
 }
