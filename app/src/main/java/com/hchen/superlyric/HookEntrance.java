@@ -38,7 +38,7 @@ import android.content.pm.ApplicationInfo;
 import android.app.AppComponentFactory;
 import java.util.HashMap;
 import java.util.Map;
-import com.hchen.hooktool.log.AndroidLog;
+import com.hchen.hooktool.log.XposedLog;
 import com.hchen.hooktool.utils.PrefsTool;
 import com.hchen.processor.HookMaps;
 import com.hchen.superlyric.anchors.DexKitRuntime;
@@ -88,10 +88,10 @@ public final class HookEntrance extends ReloadModuleEntrance {
         };
     }
 
-    private final HashMap<String, PackageReadyParam> readyPackages = new HashMap<>();
+    private final ConcurrentHashMap<String, PackageReadyParam> readyPackages = new ConcurrentHashMap<>();
     private ClassLoader systemLoader;
-    private final ConcurrentHashMap<String, List<AbsModule>> modules = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, ClassLoader> moduleClassLoaders = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, List<AbsModule>> modules = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, ClassLoader> moduleClassLoaders = new ConcurrentHashMap<>();
     private final ExecutorService cacheMigrationExecutor = Executors.newSingleThreadExecutor();
     @Nullable
     private volatile Context lastApplicationContext;
@@ -99,8 +99,8 @@ public final class HookEntrance extends ReloadModuleEntrance {
     @Override
     public void handlePackageReady(@NonNull PackageReadyParam param) {
         if (ReloadResources.retiring) return;
-        readyPackages.put(param.getPackageName(), param);
-        AndroidLog.logD(TAG, "handlePackageReady: " + param.getPackageName() + " with loader: " + param.getClassLoader());
+        readyPackages.putIfAbsent(param.getPackageName(), param);
+        XposedLog.logD(TAG, "handlePackageReady: " + param.getPackageName() + " with loader: " + param.getClassLoader());
         super.handlePackageReady(param);
 
         String packageName = param.getPackageName();
@@ -113,21 +113,20 @@ public final class HookEntrance extends ReloadModuleEntrance {
                 DexKitRuntime.initialize(param, version);
 
                 ClassLoader previousLoader = moduleClassLoaders.get(packageName);
+                if (previousLoader != null && previousLoader != param.getClassLoader()) {
+                    XposedLog.logW(TAG, "Ignoring package-ready callback from a different class loader: " + packageName);
+                    return;
+                }
                 List<AbsModule> previousModules = modules.get(packageName);
-                if (previousModules != null && previousLoader == param.getClassLoader()) {
+                if (previousModules != null) {
                     for (AbsModule module : previousModules) {
                         try {
                             module.handlePackageReady(param);
                         } catch (Throwable t) {
-                            // 单个模块失败不能中断其余模块。
-                            AndroidLog.logE(TAG, "Module " + module.getClass().getName()
+                            XposedLog.logE(TAG, "Module " + module.getClass().getName()
                                 + " failed during re-registration; skipping it", t);
                         }
                     }
-                    return;
-                }
-                if (previousLoader != null && previousLoader != param.getClassLoader()) {
-                    AndroidLog.logE(TAG, "Ignore package reload with different ClassLoader: " + packageName);
                     return;
                 }
 
@@ -139,7 +138,7 @@ public final class HookEntrance extends ReloadModuleEntrance {
                         module.handlePackageReady(param);
                         packageModules.add(module);
                     } catch (Throwable t) {
-                        AndroidLog.logE(TAG, "Module " + path + " failed during package ready; skipping it", t);
+                        XposedLog.logE(TAG, "Module " + path + " failed during package ready; skipping it", t);
                     }
                 }
                 modules.put(packageName, packageModules);
@@ -153,7 +152,7 @@ public final class HookEntrance extends ReloadModuleEntrance {
     @Override
     public void handleApplicationCreated(@NonNull Context context) {
         if (ReloadResources.retiring) return;
-        AndroidLog.logD(TAG, "handleApplicationCreated: " + context.getPackageName());
+        XposedLog.logD(TAG, "handleApplicationCreated: " + context.getPackageName());
         super.handleApplicationCreated(context);
 
         if (lastApplicationContext == context) return;
@@ -164,7 +163,7 @@ public final class HookEntrance extends ReloadModuleEntrance {
                 try {
                     module.handleApplicationCreated(context);
                 } catch (Throwable t) {
-                    AndroidLog.logE(TAG, "Module " + module.getClass().getName()
+                    XposedLog.logE(TAG, "Module " + module.getClass().getName()
                         + " failed during application created; skipping it", t);
                 }
             }
@@ -178,7 +177,7 @@ public final class HookEntrance extends ReloadModuleEntrance {
             int current = LyricCacheStore.cacheVersion();
             if (lastCleared == current) return;
             if (!LyricCacheStore.clearOnlineProviderCaches(context)) {
-                AndroidLog.logE(TAG, "Lyric cache format migration incomplete; retry on next startup");
+                XposedLog.logE(TAG, "Lyric cache format migration incomplete; retry on next startup");
                 return;
             }
             boolean committed = PrefsTool.prefs(context)
@@ -186,12 +185,12 @@ public final class HookEntrance extends ReloadModuleEntrance {
                 .putInt(PrefsKey.CACHE_FORMAT, current)
                 .commit();
             if (!committed) {
-                AndroidLog.logE(TAG, "Failed to persist lyric cache format migration; retry on next startup");
+                XposedLog.logE(TAG, "Failed to persist lyric cache format migration; retry on next startup");
                 return;
             }
-            AndroidLog.logD(TAG, "Lyric cache cleared on format upgrade: " + lastCleared + " -> " + current);
+            XposedLog.logD(TAG, "Lyric cache cleared on format upgrade: " + lastCleared + " -> " + current);
         } catch (Throwable t) {
-            AndroidLog.logE(TAG, "Failed to clear lyric cache on format upgrade", t);
+            XposedLog.logE(TAG, "Failed to clear lyric cache on format upgrade", t);
         }
     }
 
@@ -209,7 +208,7 @@ public final class HookEntrance extends ReloadModuleEntrance {
             try {
                 module.handleSystemServerStarting(param);
             } catch (Throwable t) {
-                AndroidLog.logE(TAG, "Module " + path + " failed during system start; skipping it", t);
+                XposedLog.logE(TAG, "Module " + path + " failed during system start; skipping it", t);
             }
         }
     }
@@ -222,7 +221,7 @@ public final class HookEntrance extends ReloadModuleEntrance {
                 .getDeclaredConstructor()
                 .newInstance();
         } catch (Throwable t) {
-            AndroidLog.logE(TAG, "Failed to load module " + path + "; skipping it", t);
+            XposedLog.logE(TAG, "Failed to load module " + path + "; skipping it", t);
             return null;
         }
     }
@@ -271,14 +270,14 @@ public final class HookEntrance extends ReloadModuleEntrance {
         com.hchen.superlyric.reload.ProviderWorkers.retire();
         com.hchen.superlyric.reload.SdkWorkers.close();
         com.hchen.superlyric.reload.LibraryWorkers.close();
-        AndroidLog.logI(TAG, "Hot reload: old generation retired");
+        XposedLog.logI(TAG, "Hot reload: old generation retired");
         return saved;
     }
 
     @Override
     public void handleHotReloadingFailed(@NonNull Throwable error) {
         SuperLyricSystemService.failReload();
-        AndroidLog.logE(TAG, "Hot reload retirement failed; process restart required", error);
+        XposedLog.logE(TAG, "Hot reload retirement failed; process restart required", error);
     }
 
     @SuppressWarnings("unchecked")
@@ -323,6 +322,6 @@ public final class HookEntrance extends ReloadModuleEntrance {
                 if (module instanceof MusicProvider provider && state instanceof Bundle bundle) provider.restoreReloadState(bundle);
             }
         }
-        AndroidLog.logI(TAG, "Hot reload complete: " + BuildConfig.VERSION_NAME + " / " + param.getProcessName());
+        XposedLog.logI(TAG, "Hot reload complete: " + BuildConfig.VERSION_NAME + " / " + param.getProcessName());
     }
 }
