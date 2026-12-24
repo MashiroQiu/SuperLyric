@@ -38,7 +38,15 @@ object LyriconBridge {
     private const val TAG = "SuperLyric-Lyricon"
     private const val CENTRAL_BOOT = "io.github.proify.lyricon.lyric.bridge.CENTRAL_BOOT_COMPLETED"
     const val SERVICE_READY = "com.hchen.superlyric.SERVICE_READY"
-    private val handler = Handler(Looper.getMainLooper())
+    internal var handler = Handler(Looper.getMainLooper())
+    internal var providerFactory: (Context, String) -> LyriconProvider = { context, packageName ->
+        LyriconFactory.createProvider(
+            context,
+            providerPackageName = BuildConfig.APPLICATION_ID,
+            playerPackageName = packageName,
+            processName = null
+        )
+    }
     private val worker = ReloadResources.own(Executors.newSingleThreadExecutor())
     @Volatile private var retiring = false
     @Volatile private var screenOn = false
@@ -70,7 +78,12 @@ object LyriconBridge {
         handler.removeCallbacks(providerRetry)
         providerRetryCount = 0
         bindController()
-        if (screenOn) lastPlayback?.let { source.player.setPlaybackState(it) }
+        cachedSong?.let { song ->
+            source.player.setSong(song)
+            source.player.setDisplayTranslation(true)
+        }
+        val livePlayback = controller?.takeIf { it.packageName == publisher }?.playbackState ?: lastPlayback
+        if (screenOn) livePlayback?.let { source.player.setPlaybackState(it) }
         else source.player.setPlaybackState(false)
         XposedLog.logI(TAG, "Output connected: $publisher")
     } } }
@@ -116,20 +129,29 @@ object LyriconBridge {
                     providerRetryCount = 0
                     register()
                     observeSessions()
+                    if (cachedLyric != null) bindController()
                     provider?.register()
                 }
                 CENTRAL_BOOT -> {
-                    cachedSong?.let { song ->
-                        val playerPackage = publisher ?: return@safely
-                        val playback = lastPlayback
+                    val song = cachedSong
+                    val lyric = cachedLyric
+                    val playerPackage = publisher
+                    val playback = lastPlayback
+                    if (song != null && playerPackage != null) {
                         releaseProvider()
                         createProvider(playerPackage)
-                        provider?.player?.setSong(song)
+                        cachedLyric = lyric
                         cachedSong = song
-                        provider?.player?.setDisplayTranslation(true)
                         lastPlayback = playback
-                        if (screenOn) playback?.let { provider?.player?.setPlaybackState(it) }
-                        else provider?.player?.setPlaybackState(false)
+                        provider?.player?.setSong(song)
+                        provider?.player?.setDisplayTranslation(true)
+                        bindController()
+                        if (screenOn) {
+                            val live = controller?.takeIf { it.packageName == playerPackage }?.playbackState ?: playback
+                            live?.let { provider?.player?.setPlaybackState(it) }
+                        } else {
+                            provider?.player?.setPlaybackState(false)
+                        }
                     }
                     if (screenOn) register()
                 }
@@ -212,8 +234,7 @@ object LyriconBridge {
 
     private fun createProvider(packageName: String) {
         val context = app ?: return
-        provider = LyriconFactory.createProvider(context, providerPackageName = BuildConfig.APPLICATION_ID,
-            playerPackageName = packageName, processName = null).also {
+        provider = providerFactory(context, packageName).also {
             ProviderWorkers.track(it)
             // Registration completes asynchronously; replay cached song and native clock on connect.
             it.autoSync = true
@@ -237,21 +258,15 @@ object LyriconBridge {
             player.setSong(cachedSong)
             player.setDisplayTranslation(true)
         }
-        val native = controller?.takeIf { it.packageName == packageName }?.playbackState
-        if (native != null) syncPlayback(native)
-        else {
-            val state = when (view.state?.name) {
-                "PLAYING" -> PlaybackState.STATE_PLAYING
-                "PAUSED" -> PlaybackState.STATE_PAUSED
-                "BUFFERING" -> PlaybackState.STATE_BUFFERING
-                "STOPPED" -> PlaybackState.STATE_STOPPED
-                "ERROR" -> PlaybackState.STATE_ERROR
-                else -> null
-            }
-            if (state != null) syncPlayback(PlaybackState.Builder().setState(state, view.position, view.speed,
-                SystemClock.elapsedRealtime()).build())
-        }
         bindController()
+        val native = controller?.takeIf { it.packageName == packageName }?.playbackState
+        selectPlaybackState(
+            native = native,
+            viewState = view.state?.name,
+            viewPosition = view.position,
+            viewSpeed = view.speed,
+            nowElapsedRealtime = SystemClock.elapsedRealtime()
+        )?.let(::syncPlayback)
     }
 
     private fun unbindController() {
@@ -263,14 +278,22 @@ object LyriconBridge {
     private fun bindController() {
         if (!screenOn || cachedLyric == null || !observingSessions) return
         val candidates = manager?.getActiveSessions(null).orEmpty().filter { it.packageName == publisher }
-        val next = candidates.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
-            ?: candidates.firstOrNull()
+        val next = candidates
+            .filter { isPlayingLike(it.playbackState?.state ?: PlaybackState.STATE_NONE) }
+            .maxByOrNull { it.playbackState?.lastPositionUpdateTime ?: Long.MIN_VALUE }
+            ?: candidates.maxByOrNull { it.playbackState?.lastPositionUpdateTime ?: Long.MIN_VALUE }
         if (next?.sessionToken == controller?.sessionToken) return
         unbindController()
         controller = next
         callback = next?.let { bound -> object : MediaController.Callback() {
             override fun onPlaybackStateChanged(state: PlaybackState?) { safely {
-                if (controller === bound && screenOn) state?.let(::syncPlayback)
+                if (controller === bound && screenOn && state != null) {
+                    if (!isPlayingLike(state.state)) {
+                        bindController()
+                        if (controller !== bound) return@safely
+                    }
+                    syncPlayback(state)
+                }
             } }
             override fun onSessionDestroyed() { safely {
                 if (controller === bound) {
@@ -335,6 +358,44 @@ object LyriconBridge {
     private inline fun safely(action: () -> Unit) {
         if (retiring) return
         try { action() } catch (error: Exception) { XposedLog.logE(TAG, "Bridge operation failed", error) }
+    }
+
+    internal fun isPlayingLike(state: Int): Boolean = when (state) {
+        PlaybackState.STATE_PLAYING,
+        PlaybackState.STATE_FAST_FORWARDING,
+        PlaybackState.STATE_REWINDING,
+        PlaybackState.STATE_SKIPPING_TO_NEXT,
+        PlaybackState.STATE_SKIPPING_TO_PREVIOUS -> true
+        else -> false
+    }
+
+    internal fun selectPlaybackState(
+        native: PlaybackState?,
+        viewState: String?,
+        viewPosition: Long,
+        viewSpeed: Float,
+        nowElapsedRealtime: Long
+    ): PlaybackState? {
+        if (native != null && isPlayingLike(native.state)) return native
+        val safeSpeed = if (viewSpeed > 0f) viewSpeed else 1f
+        val safePosition = viewPosition.coerceAtLeast(0L)
+        if (viewState == "PLAYING") {
+            return PlaybackState.Builder()
+                .setState(PlaybackState.STATE_PLAYING, safePosition, safeSpeed, nowElapsedRealtime)
+                .build()
+        }
+        if (native != null && native.state != PlaybackState.STATE_NONE) return native
+        val mappedState = when (viewState) {
+            "PLAYING" -> PlaybackState.STATE_PLAYING
+            "PAUSED" -> PlaybackState.STATE_PAUSED
+            "BUFFERING" -> PlaybackState.STATE_BUFFERING
+            "STOPPED" -> PlaybackState.STATE_STOPPED
+            "ERROR" -> PlaybackState.STATE_ERROR
+            else -> null
+        } ?: return null
+        return PlaybackState.Builder()
+            .setState(mappedState, safePosition, safeSpeed, nowElapsedRealtime)
+            .build()
     }
 
     internal fun retryDelay(attempt: Int): Long = 1_000L shl attempt.coerceIn(0, 5)

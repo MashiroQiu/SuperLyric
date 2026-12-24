@@ -51,8 +51,8 @@ android {
         minSdk 30
         targetSdk 37
         // noinspection HighAppVersionCode
-        versionCode 2026120601
-        versionName "4.2-api102-r6"
+        versionCode 2026122401
+        versionName "4.2-api102-r7"
 
         ndk {
             // noinspection ChromeOsAbiSupport
