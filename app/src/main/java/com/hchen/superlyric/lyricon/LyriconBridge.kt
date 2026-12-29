@@ -12,14 +12,18 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import com.hchen.hooktool.log.XposedLog
 import androidx.core.content.ContextCompat
 import com.hchen.superlyric.BuildConfig
+import com.hchen.superlyric.core.AccessPolicy
+import com.hchen.superlyric.core.SystemUiServiceRequest
 import com.hchen.superlyric.reload.ReloadResources
 import com.hchen.superlyric.reload.ProviderWorkers
+import com.hchen.superlyric.reload.SdkWorkers
 import com.hchen.superlyricapi.LyricListener
 import com.hchen.superlyricapi.LyricView
 import com.hchen.superlyricapi.Receiver
@@ -60,6 +64,7 @@ object LyriconBridge {
     private var retryCount = 0
     private var providerRetryCount = 0
     private var inputVersion = 0L
+    private var registrationId = 0L
     private var manager: MediaSessionManager? = null
     private var observingSessions = false
     private var controller: MediaController? = null
@@ -115,6 +120,7 @@ object LyriconBridge {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenOn = false
+                    registrationId++
                     handler.removeCallbacks(retry)
                     handler.removeCallbacks(providerRetry)
                     provider?.player?.setPlaybackState(false)
@@ -158,7 +164,7 @@ object LyriconBridge {
                 SERVICE_READY, Intent.ACTION_USER_UNLOCKED -> if (screenOn) {
                     worker.execute { runCatching {
                         SuperLyric.receiver().unregister(listener)
-                        com.hchen.superlyric.reload.SdkWorkers.resetTransport()
+                        SdkWorkers.resetTransport()
                     }
                         .onFailure { XposedLog.logW(TAG, "Transport reset failed", it) } }
                     retryCount = 0; register()
@@ -204,18 +210,39 @@ object LyriconBridge {
         manager?.removeOnActiveSessionsChangedListener(sessions)
     }
 
-    private fun register() {
+    private fun requestService(id: Long) {
+        val context = app ?: return
+        val request = Intent(SystemUiServiceRequest.ACTION).apply {
+            setPackage("android")
+            addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY)
+        }
+        context.sendOrderedBroadcast(request, null, object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) { safely {
+                if (!screenOn || registrationId != id) return@safely
+                val endpoint = getResultExtras(false)?.getBinder(AccessPolicy.V4_SERVICE) ?: return@safely
+                register(endpoint)
+            } }
+        }, handler, 0, null, null)
+    }
+
+    private fun register(endpoint: IBinder? = null) {
         handler.removeCallbacks(retry)
         if (retiring || !screenOn) return
+        val id = ++registrationId
         val version = inputVersion
         worker.execute {
+            if (endpoint != null) {
+                runCatching { SdkWorkers.recoverTransport(endpoint) }
+                    .onFailure { XposedLog.logW(TAG, "Service recovery failed", it) }
+            }
             val result = runCatching { SuperLyric.receiver().register(listener) }
                 .onFailure { XposedLog.logW(TAG, "SuperLyric subscription failed", it) }.getOrNull()
             val registered = result == Receiver.RegisterResult.OK
             val snapshot = if (registered) runCatching { SuperLyric.receiver().latest() } else null
             handler.post { safely {
-                if (!screenOn) return@safely
+                if (!screenOn || registrationId != id) return@safely
                 if (registered) {
+                    if (retryCount > 0) XposedLog.logI(TAG, "SuperLyric input reconnected")
                     retryCount = 0
                     if (inputVersion == version) {
                         snapshot?.onSuccess { latest ->
@@ -226,6 +253,9 @@ object LyriconBridge {
                     handler.postDelayed(retry, retryDelay(retryCount++))
                     if (retryCount == 1 || retryCount == 6) {
                         XposedLog.logW(TAG, "SuperLyric input unavailable ($result); retry scheduled")
+                    }
+                    if (result == Receiver.RegisterResult.SERVICE_UNAVAILABLE && endpoint == null) {
+                        requestService(id)
                     }
                 }
             } }

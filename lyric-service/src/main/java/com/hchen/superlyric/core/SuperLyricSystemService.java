@@ -44,6 +44,7 @@ public final class SuperLyricSystemService extends CoreTool {
     private static Object sAms;
     private static com.hchen.superlyric.reload.ServiceEndpoint legacyEndpoint;
     private static com.hchen.superlyric.reload.ServiceEndpoint v4Endpoint;
+    private static SystemUiServiceRequest systemUiRequest;
     private static Map<String, Object> restoring;
     private static volatile LyricRuntime sRuntime;
     private static volatile SuperLyricService sSuperLyricService;
@@ -87,6 +88,11 @@ public final class SuperLyricSystemService extends CoreTool {
 
     public static Map<String, Object> retireAndSave() {
         Map<String, Object> state = new HashMap<>();
+        if (systemUiRequest != null) {
+            Context context = (Context) getField(sAms, "mContext");
+            context.unregisterReceiver(systemUiRequest);
+            systemUiRequest = null;
+        }
         if (legacyEndpoint != null) { legacyEndpoint.beginRetirement(); state.put("legacy", legacyEndpoint.save()); }
         if (v4Endpoint != null) { v4Endpoint.beginRetirement(); state.put("v4", v4Endpoint.save()); }
         state.put("ams", sAms);
@@ -119,6 +125,13 @@ public final class SuperLyricSystemService extends CoreTool {
         sSuperLyricV4Service = new SuperLyricV4Service(runtime);
         legacyEndpoint.publish(sSuperLyricService);
         v4Endpoint.publish(sSuperLyricV4Service);
+        try {
+            SystemUiServiceRequest request = new SystemUiServiceRequest(v4Endpoint.binder);
+            request.register(context);
+            systemUiRequest = request;
+        } catch (RuntimeException error) {
+            logE(TAG, "Could not register SystemUI service recovery", error);
+        }
         SystemPlayStateListener listener = new SystemPlayStateListener(context, runtime);
         runtime.setSystemPlayStateListener(listener);
         if (!listener.register()) throw new IllegalStateException("MediaSession listener unavailable");
