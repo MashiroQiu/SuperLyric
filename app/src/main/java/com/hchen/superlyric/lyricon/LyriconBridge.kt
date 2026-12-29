@@ -328,7 +328,10 @@ object LyriconBridge {
         providerRetryCount = 0
         provider?.let { previous ->
             previous.service.removeConnectionListener(connectionListener)
-            runCatching { previous.player.setPlaybackState(false); previous.player.setSong(null) }
+            runCatching {
+                previous.player.setPlaybackState(false)
+                previous.player.setSong(null)
+            }.onFailure { XposedLog.logW(TAG, "Failed to clear the previous Lyricon player", it) }
             previous.destroy()
             ProviderWorkers.release(previous)
         }
