@@ -38,7 +38,13 @@ object KuGouAnchors {
     private const val SUCCESS = "com.kugou.android.music.lyrloadsuccess"
     private const val EMPTY = "com.kugou.android.music.lyrloadempty"
     private val bus = AnchorBus<LyricEvent>()
+
+    @Volatile
     private var installed = false
+
+    @get:JvmStatic
+    val needsApiFallback: Boolean
+        get() = !installed && isPlaybackProcess()
 
     @Volatile
     private var hashGetter: Method? = null
@@ -51,11 +57,14 @@ object KuGouAnchors {
 
     fun playingHash(): String? = hashGetter?.callStaticMethod() as? String
 
+    private fun isPlaybackProcess(): Boolean {
+        val process = Application.getProcessName()
+        return process.endsWith(":support") || process.endsWith(".support")
+    }
+
     @Synchronized
     fun install() {
-        if (installed) return
-        val process = Application.getProcessName()
-        if (!process.endsWith(":support") && !process.endsWith(".support")) return
+        if (installed || !isPlaybackProcess()) return
         val show = DexkitCache.findMember<Method?, MethodData?>("kugou_show_lyric_v1") { bridge ->
             bridge.findClass { matcher { usingEqStrings(SUCCESS, EMPTY) } }
                 .flatMap { it.methods }

@@ -45,6 +45,10 @@ public class KuGouProvider extends MusicProvider {
     @NonNull
     @Override
     protected LyricPlan createLyricPlan() {
+        // 仅在播放进程未装上回调时检索，避免网络结果抢在宿主的晚到歌词前生效。
+        if (KuGouAnchors.getNeedsApiFallback()) {
+            return new LyricPlan(null, new KuGouApiSource());
+        }
         return new LyricPlan(new KuGouHookSource(), null);
     }
 
