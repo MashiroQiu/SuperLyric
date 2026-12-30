@@ -123,4 +123,13 @@ class ServiceRecoveryTest {
         old.value.binderDied()
         assertEquals(40, SuperLyric.serverApiVersion())
     }
+
+    @Test
+    fun `resetTransport ignores missing death link during hot reload`() {
+        `when`(service.apiVersion).thenReturn(40)
+        assertTrue(SdkWorkers.recoverTransport(binder))
+        `when`(binder.unlinkToDeath(any(), eq(0)))
+            .thenThrow(NoSuchElementException("Death link does not exist (NAME_NOT_FOUND)"))
+        assertDoesNotThrow { SdkWorkers.resetTransport() }
+    }
 }

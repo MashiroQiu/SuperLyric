@@ -744,6 +744,11 @@ public final class LyricRuntime {
         broadcastStateFrame(packageName);
     }
 
+    public void onSystemPlaybackStateSynced(@NonNull String packageName, @NonNull PlaybackState state) {
+        playback.onPlaybackStateSynced(packageName, state);
+        broadcastStateFrame(packageName);
+    }
+
     public void onSystemMetadataChanged(@NonNull String packageName, @Nullable MediaMetadata metadata) {
         playback.onMetadataChanged(packageName, metadata);
     }

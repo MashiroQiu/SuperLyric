@@ -245,13 +245,33 @@ public final class SystemPlayStateListener {
             return mController.getSessionToken().equals(preferredTokens.get(mController.getPackageName()));
         }
 
+        private static boolean isTerminalState(int state) {
+            return state == PlaybackState.STATE_STOPPED || state == PlaybackState.STATE_ERROR;
+        }
+
+        private static boolean isTerminalOrUnset(@Nullable PlaybackState state) {
+            return state == null
+                || state.getState() == PlaybackState.STATE_NONE
+                || isTerminalState(state.getState());
+        }
+
         private void syncLatest() {
             if (!isCurrent() || !isPreferred()) return;
             try {
                 MediaMetadata metadata = mController.getMetadata();
                 if (metadata != null) onMetadataChanged(metadata);
                 PlaybackState state = mController.getPlaybackState();
-                if (state != null) onPlaybackStateChanged(state);
+                if (state != null) {
+                    lastState = state;
+                    String pkg = mController.getPackageName();
+                    if (!mRuntime.isSystemPlayStateListenerDisabled(pkg) && mRuntime.isPublisher(pkg)) {
+                        if (isTerminalState(state.getState())) {
+                            mRuntime.onSystemPlaybackStateSynced(pkg, state);
+                        } else {
+                            mRuntime.onSystemPlaybackStateChanged(pkg, state);
+                        }
+                    }
+                }
             } catch (Throwable error) {
                 XposedLog.logW(TAG, "Failed to sync state for " + mController.getPackageName(), error);
             }
@@ -280,7 +300,11 @@ public final class SystemPlayStateListener {
             }
 
             if (mRuntime.isPublisher(pkg)) {
-                mRuntime.onSystemPlaybackStateChanged(pkg, state);
+                if (isTerminalState(state.getState()) && isTerminalOrUnset(previous)) {
+                    mRuntime.onSystemPlaybackStateSynced(pkg, state);
+                } else {
+                    mRuntime.onSystemPlaybackStateChanged(pkg, state);
+                }
             }
         }
 

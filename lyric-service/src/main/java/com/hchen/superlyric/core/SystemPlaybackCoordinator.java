@@ -194,6 +194,22 @@ final class SystemPlaybackCoordinator {
         }
     }
 
+    void onPlaybackStateSynced(@NonNull String packageName, @NonNull PlaybackState state) {
+        if (!PublisherRegistry.isPublisher(packageName)) return;
+
+        XposedLog.logD(TAG, "onSystemPlaybackStateSynced: pkg=" + packageName
+            + ", state=" + state.getState()
+            + ", pos=" + state.getPosition() + "ms");
+
+        synchronized (registry.lock) {
+            PublisherRegistry.Session session = registry.getOrCreateSession(packageName);
+            session.playbackState = state;
+            if (TextUtils.equals(registry.activePublisher, packageName) && session.fullLyric) {
+                tracker.onPlaybackStateChanged(state);
+            }
+        }
+    }
+
     void onMetadataChanged(@NonNull String packageName, @Nullable MediaMetadata metadata) {
         if (!PublisherRegistry.isPublisher(packageName) || metadata == null) return;
 

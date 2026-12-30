@@ -50,7 +50,13 @@ internal object BinderHub {
     fun reset() {
         synchronized(this) {
             cached = null
-            watched?.let { (binder, recipient) -> binder.unlinkToDeath(recipient, 0) }
+            watched?.let { (binder, recipient) ->
+                try {
+                    binder.unlinkToDeath(recipient, 0)
+                } catch (ignored: NoSuchElementException) {
+                    // Binder may already be dead or unlinked on hot reload.
+                }
+            }
             watched = null
         }
     }

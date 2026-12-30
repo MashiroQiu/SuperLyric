@@ -136,4 +136,53 @@ class SystemPlayStateListenerTest {
         verify(current, times(1)).registerCallback(any(), same(h.handler));
         assertTrue(h.tasks.isEmpty());
     }
+
+    @Test void initialAndSyncedStoppedSnapshotsDoNotTriggerStopTransitions() {
+        Harness h = new Harness();
+        MediaController stopped = h.controller("com.netease.cloudmusic", PlaybackState.STATE_STOPPED);
+        h.start(stopped);
+        verify(h.runtime).onSystemPlaybackStateSynced("com.netease.cloudmusic", stopped.getPlaybackState());
+        verify(h.runtime, never()).onSystemPlaybackStateChanged(eq("com.netease.cloudmusic"), any());
+
+        clearInvocations(h.runtime);
+        h.listener.syncCurrentStateForPackage("com.netease.cloudmusic");
+        h.drain();
+        verify(h.runtime).onSystemPlaybackStateSynced("com.netease.cloudmusic", stopped.getPlaybackState());
+        verify(h.runtime, never()).onSystemPlaybackStateChanged(eq("com.netease.cloudmusic"), any());
+    }
+
+    @Test void repeatedStoppedIsSyncedWhilePlayingOrPausedToStoppedIsLive() {
+        Harness h = new Harness();
+        MediaController controller = h.controller("com.netease.cloudmusic", PlaybackState.STATE_STOPPED);
+        h.start(controller);
+        clearInvocations(h.runtime);
+
+        PlaybackState repeatedStopped = mock(PlaybackState.class);
+        when(repeatedStopped.getState()).thenReturn(PlaybackState.STATE_STOPPED);
+        h.callbacks.get(controller).onPlaybackStateChanged(repeatedStopped);
+        verify(h.runtime).onSystemPlaybackStateSynced("com.netease.cloudmusic", repeatedStopped);
+        verify(h.runtime, never()).onSystemPlaybackStateChanged(eq("com.netease.cloudmusic"), any());
+
+        clearInvocations(h.runtime);
+        PlaybackState playing = mock(PlaybackState.class);
+        when(playing.getState()).thenReturn(PlaybackState.STATE_PLAYING);
+        PlaybackState stoppedAfterPlay = mock(PlaybackState.class);
+        when(stoppedAfterPlay.getState()).thenReturn(PlaybackState.STATE_STOPPED);
+        h.callbacks.get(controller).onPlaybackStateChanged(playing);
+        h.callbacks.get(controller).onPlaybackStateChanged(stoppedAfterPlay);
+        verify(h.runtime).onSystemPlaybackStateChanged("com.netease.cloudmusic", playing);
+        verify(h.runtime).onSystemPlaybackStateChanged("com.netease.cloudmusic", stoppedAfterPlay);
+        verify(h.runtime, never()).onSystemPlaybackStateSynced(eq("com.netease.cloudmusic"), eq(stoppedAfterPlay));
+
+        clearInvocations(h.runtime);
+        PlaybackState paused = mock(PlaybackState.class);
+        when(paused.getState()).thenReturn(PlaybackState.STATE_PAUSED);
+        PlaybackState stoppedAfterPause = mock(PlaybackState.class);
+        when(stoppedAfterPause.getState()).thenReturn(PlaybackState.STATE_STOPPED);
+        h.callbacks.get(controller).onPlaybackStateChanged(paused);
+        h.callbacks.get(controller).onPlaybackStateChanged(stoppedAfterPause);
+        verify(h.runtime).onSystemPlaybackStateChanged("com.netease.cloudmusic", paused);
+        verify(h.runtime).onSystemPlaybackStateChanged("com.netease.cloudmusic", stoppedAfterPause);
+        verify(h.runtime, never()).onSystemPlaybackStateSynced(eq("com.netease.cloudmusic"), eq(stoppedAfterPause));
+    }
 }

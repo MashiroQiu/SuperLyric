@@ -74,6 +74,9 @@ abstract class MusicProvider : AbsPublisher() {
     @Volatile
     private var lastDumpedStableId: String? = null
 
+    @Volatile
+    private var lastPlaybackSignal: PlaybackSignal? = null
+
     private val stopConfirmer: ScheduledExecutorService =
         com.hchen.superlyric.reload.ReloadResources.own(Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "SuperLyric-StopConfirm").apply { isDaemon = true }
@@ -213,46 +216,68 @@ abstract class MusicProvider : AbsPublisher() {
     private fun onPlaybackStateChanged(state: PlaybackState) {
         if (closed) return
         val signal = PlaybackStates.toSignal(state.state)
+        val previousSignal = lastPlaybackSignal
+        lastPlaybackSignal = signal
+        val wasInactiveOrTerminal = previousSignal == null
+            || previousSignal == PlaybackSignal.UNKNOWN
+            || previousSignal == PlaybackSignal.STOPPED
+            || previousSignal == PlaybackSignal.ERROR
         XposedLog.logD(
             providerTag,
             "Playback state=${state.state}, signal=$signal, pendingStop=${stopGate.isPending}, " +
                     "id=${lastSeenIdentity?.stableId}"
         )
 
-        // 非终态信号先记证据，再交给 StopGate 判定。
-        when (signal) {
-            PlaybackSignal.PLAYING, PlaybackSignal.PAUSED, PlaybackSignal.ACTIVE ->
-                stopEvidence.record()
+        if ((signal == PlaybackSignal.STOPPED || signal == PlaybackSignal.ERROR) && wasInactiveOrTerminal) {
+            XposedLog.logD(providerTag, "$signal ignored without prior active/paused playback")
+        } else {
+            // 非终态信号先记证据，再交给 StopGate 判定。
+            when (signal) {
+                PlaybackSignal.PLAYING, PlaybackSignal.PAUSED, PlaybackSignal.ACTIVE ->
+                    stopEvidence.record()
 
-            PlaybackSignal.STOPPED, PlaybackSignal.ERROR, PlaybackSignal.SESSION_GONE,
-            PlaybackSignal.UNKNOWN -> Unit
-        }
-
-        when (stopGate.onSignal(signal)) {
-            StopGate.Decision.ARMED -> {
-                stopEvidence.snapshot()
-                XposedLog.logD(providerTag, "$signal received; awaiting confirmation")
+                PlaybackSignal.STOPPED, PlaybackSignal.ERROR, PlaybackSignal.SESSION_GONE,
+                PlaybackSignal.UNKNOWN -> Unit
             }
 
-            StopGate.Decision.CANCELLED ->
-                XposedLog.logD(providerTag, "Pending stop cancelled by $signal")
-
-            // 只有存在待确认停止时才记录。
-            StopGate.Decision.IGNORED ->
-                if (stopGate.isPending) {
-                    XposedLog.logD(providerTag, "$signal ignored while a stop is pending")
+            when (stopGate.onSignal(signal)) {
+                StopGate.Decision.ARMED -> {
+                    stopEvidence.snapshot()
+                    XposedLog.logD(providerTag, "$signal received; awaiting confirmation")
                 }
+
+                StopGate.Decision.CANCELLED ->
+                    XposedLog.logD(providerTag, "Pending stop cancelled by $signal")
+
+                // 只有存在待确认停止时才记录。
+                StopGate.Decision.IGNORED ->
+                    if (stopGate.isPending) {
+                        XposedLog.logD(providerTag, "$signal ignored while a stop is pending")
+                    }
+            }
         }
 
         // 宿主恢复播放时通常不重发 metadata，需要主动重建停止后的身份。
-        if ((signal == PlaybackSignal.PLAYING || signal == PlaybackSignal.ACTIVE) &&
-            !stopGate.isPending &&
-            orchestrator.state == LyricOrchestrator.State.IDLE
-        ) {
-            val identity = lastSeenIdentity
-            if (identity != null) {
-                XposedLog.logD(providerTag, "Playback resumed after stop; restarting resolution")
-                orchestrator.onTrackChanged(identity)
+        if ((signal == PlaybackSignal.PLAYING || signal == PlaybackSignal.ACTIVE) && !stopGate.isPending) {
+            if (orchestrator.state == LyricOrchestrator.State.IDLE) {
+                val identity = lastSeenIdentity
+                if (identity != null) {
+                    XposedLog.logD(providerTag, "Playback resumed after stop; restarting resolution")
+                    orchestrator.onTrackChanged(identity)
+                }
+            } else if (wasInactiveOrTerminal && orchestrator.state == LyricOrchestrator.State.ACTIVE) {
+                val doc = AbsPublisher.lastPublishedDoc()
+                val identity = lastSeenIdentity
+                if (doc != null && !doc.isEmpty && (
+                        identity == null
+                            || identity.stableId == null
+                            || TrackIdentity.normalizeStableId(identity.stableId) ==
+                                TrackIdentity.normalizeStableId(doc.lyricId)
+                        )
+                ) {
+                    XposedLog.logD(providerTag, "Playback restarted from inactive/terminal state; republishing cached lyric")
+                    AbsPublisher.publishFullLyric(doc)
+                }
             }
         }
     }
@@ -405,6 +430,7 @@ abstract class MusicProvider : AbsPublisher() {
 
     fun closeForReload() {
         closed = true
+        lastPlaybackSignal = null
         stopGate.onEvidence()
         if (::orchestrator.isInitialized) orchestrator.onPlaybackStopped()
         nativeSource?.cancel()
