@@ -50,20 +50,23 @@ final class ReloadEndpoints {
         module.hook(Binder.class.getDeclaredMethod("onTransact", int.class, Parcel.class, Parcel.class, int.class))
             .setId("slx.reload.endpoints")
             .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
-            .intercept(chain -> {
-                Object binder = chain.getThisObject();
-                for (int i = 0; i < endpoints.length; i++) {
-                    if (binder != endpoints[i]) continue;
-                    lock.readLock().lock();
-                    try {
-                        if (targets == null) throw new RemoteException("SuperLyricX reloading");
-                        return targets[i].transact((int) chain.getArg(0), (Parcel) chain.getArg(1),
-                            (Parcel) chain.getArg(2), (int) chain.getArg(3));
-                    } finally {
-                        lock.readLock().unlock();
+            .intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object binder = chain.getThisObject();
+                    for (int i = 0; i < endpoints.length; i++) {
+                        if (binder != endpoints[i]) continue;
+                        lock.readLock().lock();
+                        try {
+                            if (targets == null) throw new RemoteException("SuperLyricX reloading");
+                            return targets[i].transact((int) chain.getArg(0), (Parcel) chain.getArg(1),
+                                (Parcel) chain.getArg(2), (int) chain.getArg(3));
+                        } finally {
+                            lock.readLock().unlock();
+                        }
                     }
+                    return chain.proceed();
                 }
-                return chain.proceed();
             });
     }
 

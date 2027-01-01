@@ -116,8 +116,8 @@ android {
         applicationId = "com.hchen.superlyricx"
         minSdk = 30
         targetSdk = 37
-        versionCode = 2027010101
-        versionName = "1.0.0-api102-r1"
+        versionCode = 2027010102
+        versionName = "1.0.0-api102-r2"
         buildConfigField("String", "BUILD_HASH", "\"$buildHash\"")
 
         ndk {
@@ -159,6 +159,8 @@ android {
     }
 
     packaging {
+        // Compress the remaining DEX files for direct APK distribution.
+        dex.useLegacyPackaging = true
         resources {
             excludes += listOf(
                 "/DebugProbesKt.bin",

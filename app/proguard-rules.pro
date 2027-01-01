@@ -16,6 +16,12 @@
 -keep class com.hchen.superlyricx.plugin.app.** { *; }
 -keep class com.hchen.superlyricx.service.core.SuperLyricSystemService { *; }
 
+# The framework calls into this hook from system_server. Keep its API-only types
+# isolated from the regular app and the plugin host during class merging.
+-keep class com.hchen.superlyricx.service.core.ReloadEndpoints { *; }
+-keep class com.hchen.superlyricx.service.core.ReloadEndpoints$* { *; }
+-keep class * implements io.github.libxposed.api.XposedInterface$Hooker { *; }
+
 # Keep miuix-nav @Serializable route hierarchy and generated serializers
 -keep class com.hchen.superlyricx.ui.navigation.** { *; }
 
