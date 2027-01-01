@@ -1,3 +1,23 @@
+## SuperLyricX R2 与词幕 XY23 · R8 精简版
+
+- [SuperLyricX-1.0.0-api102-r2-R8-20270101.apk](https://github.com/MashiroQiu/SuperLyric/raw/refs/heads/apk-20261111-paired/SuperLyricX-1.0.0-api102-r2-R8-20270101.apk) · 34.00 MB → 5.50 MB，减少 83.8% · 源码 [`71f8c5d`](https://github.com/MashiroQiu/SuperLyric/commit/71f8c5d85c0dc15b01d15ef2e69c2b9afa970e46)
+- [Lyricon-1.0.50-xy23-api102-R8-20270101.apk](https://github.com/MashiroQiu/lyricon/raw/refs/heads/apk-20261111-paired/Lyricon-1.0.50-xy23-api102-R8-20270101.apk) · 29.37 MB → 5.83 MB，减少 80.1% · 源码 [`39dd1bd`](https://github.com/MashiroQiu/lyricon/commit/39dd1bda86cdac44900de0e0681cf1f7981e00c8)
+
+两个签名 Release 包均启用 R8 和资源裁剪。SuperLyricX 额外压缩 DEX，并保留外部插件需要的接口。词幕缩小 OpenAI SDK 的保留范围，保留歌词翻译和流式解读使用的 Chat Completions 模型。
+
+### 安装与验证
+
+- 上一组 R1 和 XY22 用户可以直接覆盖安装。签名与上一版一致，版本号已递增。首次从旧 SuperLyric 迁移请先禁用旧模块，启用 X 的系统框架和词幕的系统界面作用域，再重启一次。
+- 建议测试切换音乐应用、熄屏再亮屏、控制图标、AI 翻译和流式解读。若更新后热重载未生效，可重启一次。
+- 已检查 R8 输出、APK 签名、API 102 入口、热重载方法、插件入口和词幕控制图标。单元测试在 JVM 上运行，尚未在手机实测裁剪版。
+- [上一版 R1 与 XY22](https://github.com/MashiroQiu/lyricon/releases/tag/slx-api102-20270101) 仍可下载。回退至低版本前请先备份配置。
+
+- SuperLyricX 共 104 项测试通过，SHA-256 `97e53746357137dfebd3c34e276e23eab6bcef23811854684cab01414b82bcf7`
+
+- lyricon 共 145 项测试通过，SHA-256 `d7242c64324d99ff10f159c08bbd574f0551d8cc8b3edc729b6d7854d7321891`
+
+---
+
 ## SuperLyricX 与词幕配套测试版 · 2027-01-01
 
 - [SuperLyricX-1.0.0-api102-r1-20270101.apk](https://github.com/MashiroQiu/SuperLyric/raw/refs/heads/apk-20261111-paired/SuperLyricX-1.0.0-api102-r1-20270101.apk) · 源码 [`8005f62`](https://github.com/MashiroQiu/SuperLyric/commit/8005f624e3c4abd091caab23a74e560f9c123441)
