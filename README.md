@@ -1,3 +1,30 @@
+## SuperLyricX 与词幕配套测试版 · 2027-01-01
+
+- [SuperLyricX-1.0.0-api102-r1-20270101.apk](https://github.com/MashiroQiu/SuperLyric/raw/refs/heads/apk-20261111-paired/SuperLyricX-1.0.0-api102-r1-20270101.apk) · 源码 [`8005f62`](https://github.com/MashiroQiu/SuperLyric/commit/8005f624e3c4abd091caab23a74e560f9c123441)
+- [Lyricon-1.0.50-xy22-api102-slx-20270101.apk](https://github.com/MashiroQiu/lyricon/raw/refs/heads/apk-20261111-paired/Lyricon-1.0.50-xy22-api102-slx-20270101.apk) · 源码 [`cf84be2`](https://github.com/MashiroQiu/lyricon/commit/cf84be2bdf1a347282a1da888b6a1c3bf947e246)
+
+SuperLyricX 基于 [HChenX/SuperLyricX 3da3155](https://github.com/HChenX/SuperLyricX/commit/3da315512adf46937e19e28f5f817aaffaa42a42)，在 MashiroQiu/SuperLyric 的独立分支维护。保留 R9 作为回退版本。热重载会重新接管系统服务并恢复仍存活的订阅，重新读取媒体会话。
+
+词幕通过 SuperLyricApi 5.0 在系统界面接收歌词，沿用现有的超级岛避让、图标、逐字高亮和译文显示。熄屏时暂停接收，亮屏时恢复。播放期间若长时间没有回调，会检查订阅状态并尝试重连。
+
+### 首次迁移
+
+1. 备份配置。先在 LSPosed 禁用旧 SuperLyric。旧版与 X 不能同时启用。
+2. 安装两包。词幕可覆盖本仓库 12 月 30 日配套包。X 是独立应用，官方版 X 与本版签名不同。
+3. 在支持 API 102 的 LSPosed 中启用 SuperLyricX，勾选系统框架。保留词幕原作用域并确认勾选系统界面。首次迁移重启一次。
+4. 打开 X 确认服务正常。默认使用网络词源，如需 QQ 音乐、网易云或酷狗概念版的本地歌词，在 X 的「插件 → 商店」按需装对应插件，按提示设置作用域。
+5. 可先试开机直接播放、切换播放器、息屏再亮屏。若需回退，禁用 X，重新启用 R9，恢复旧配套词幕后重启。
+
+### 验证
+
+两包均为签名 Release 构建，关闭了代码混淆和资源缩减。已核对签名、模块入口和 API 102 声明。热重载交接使用模拟 Binder 测试，尚未在实体手机上验证 LSPosed、实际歌词显示和功耗。
+
+- SuperLyricX 共 104 项测试通过，SHA-256 `969041002daeeacad5a6ae75dd175ac36c2031424db64e5f6dffe1dc2d0e8df7`
+
+- lyricon 共 145 项测试通过，SHA-256 `60cca4728319d0459eef6e76887ce88330fac72c1f30f0ba0a30468b3ab1c461`
+
+---
+
 ## 2026-12-30 · LSPosed API 102 配套测试包
 
 - [SuperLyric-4.2-api102-r9-20261230.apk](https://github.com/MashiroQiu/SuperLyric/raw/refs/heads/apk-20261111-paired/SuperLyric-4.2-api102-r9-20261230.apk) · 源码 [`750a211`](https://github.com/MashiroQiu/SuperLyric/commit/750a2116ab6c66a19f83a8d7b424869bb6bcff83)
