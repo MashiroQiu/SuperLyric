@@ -43,5 +43,7 @@ dependencies {
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.json)
+    testImplementation(libs.api)
+    testImplementation("org.mockito:mockito-core:5.18.0")
     testRuntimeOnly(libs.junit.platform.launcher)
 }

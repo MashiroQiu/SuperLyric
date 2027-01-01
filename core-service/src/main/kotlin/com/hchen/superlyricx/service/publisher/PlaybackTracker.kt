@@ -141,6 +141,12 @@ class PlaybackTracker @JvmOverloads constructor(
         }
     }
 
+    fun closeForReload() {
+        stop()
+        handler.removeCallbacksAndMessages(null)
+        thread.quitSafely()
+    }
+
     fun stop() {
         lyric = null
         clock.reset()

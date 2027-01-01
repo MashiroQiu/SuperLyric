@@ -124,6 +124,7 @@ class PluginCoordinator(
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            if (retired) return
             hostBinderRef.set(service)
             pendingBindLatch?.countDown()
             SlxLog.i(TAG, "Connected to isolated :plugin host service")
@@ -610,6 +611,14 @@ class PluginCoordinator(
         }
     }
 
+    @Volatile private var retired = false
+
+    fun closeForReload() {
+        retired = true
+        pendingBindLatch?.countDown()
+        unbindHostIfNeeded()
+    }
+
     private fun ensureHostBound(waitMs: Long): IBinder? {
         val existing = hostBinderRef.get()
         if (existing != null && existing.isBinderAlive) return existing
@@ -618,6 +627,7 @@ class PluginCoordinator(
 
         val latch: CountDownLatch
         synchronized(bindLock) {
+            if (retired) return null
             val again = hostBinderRef.get()
             if (again != null && again.isBinderAlive) return again
             latch = pendingBindLatch?.takeIf { it.count > 0 } ?: CountDownLatch(1).also {

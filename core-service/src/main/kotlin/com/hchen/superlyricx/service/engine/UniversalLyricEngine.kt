@@ -174,6 +174,16 @@ class UniversalLyricEngine @JvmOverloads constructor(
 
     fun currentStatus(): EngineStatusSnapshot = currentStatus
 
+    fun closeForReload() {
+        trackEpochSeq.incrementAndGet()
+        cancelAllCaptures()
+        resetPluginTrackState()
+        clearPendingCalibration()
+        holdScheduler.shutdownNow()
+        audioExecutor.shutdownNow()
+        executor.shutdownNow()
+    }
+
     private fun cancelAllCaptures(): Long {
         val nextCaptureEpoch = captureEpochSeq.incrementAndGet()
         captureController.cancel(nextCaptureEpoch)

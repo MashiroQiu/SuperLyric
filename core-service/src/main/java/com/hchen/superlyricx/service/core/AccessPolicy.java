@@ -307,4 +307,17 @@ public final class AccessPolicy {
     private static Object legacyRawMetadata(@NonNull Bundle meta, @NonNull String key) {
         return meta.get(key);
     }
+
+    static synchronized void closeForReload() {
+        if (sReceiverRegistered && sContext != null) {
+            try {
+                sContext.unregisterReceiver(sPackageReceiver);
+            } catch (RuntimeException e) {
+                SlxLog.w(TAG, "Could not remove package observer", e);
+            }
+        }
+        sReceiverRegistered = false;
+        sContext = null;
+        sLevels.clear();
+    }
 }

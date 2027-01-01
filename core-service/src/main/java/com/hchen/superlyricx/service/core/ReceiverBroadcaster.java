@@ -23,6 +23,7 @@ package com.hchen.superlyricx.service.core;
 
 import android.os.DeadObjectException;
 import android.os.IBinder;
+import android.os.Bundle;
 import android.os.RemoteCallbackList;
 
 import androidx.annotation.NonNull;
@@ -49,10 +50,16 @@ final class ReceiverBroadcaster {
     private static final String TAG = "SLX-Receiver";
 
     private static final class Entry {
+        final int uid;
+        final int pid;
+        final String pkg;
         final ISuperLyricReceiver receiver;
         final boolean supportsFullLyric;
 
-        Entry(@NonNull ISuperLyricReceiver receiver, boolean supportsFullLyric) {
+        Entry(@NonNull ISuperLyricReceiver receiver, boolean supportsFullLyric, int uid, int pid, String pkg) {
+            this.uid = uid;
+            this.pid = pid;
+            this.pkg = pkg;
             this.receiver = receiver;
             this.supportsFullLyric = supportsFullLyric;
         }
@@ -100,7 +107,7 @@ final class ReceiverBroadcaster {
                 SlxLog.w(TAG, "Refusing 3.x receiver by quota: uid=" + uid + ", pkg=" + pkg);
                 return;
             }
-            Entry entry = new Entry(receiver, supportsFullLyric);
+            Entry entry = new Entry(receiver, supportsFullLyric, uid, pid, pkg);
             if (admission == SubscriberBudget.Admission.DUPLICATE) {
                 entries.put(binder, entry);
                 return;
@@ -196,6 +203,35 @@ final class ReceiverBroadcaster {
                     }
                 }
             }
+        }
+    }
+    Bundle retire() {
+        Bundle saved = new Bundle();
+        int index = 0;
+        for (Entry entry : entries.values()) {
+            Bundle record = new Bundle();
+            record.putBinder("binder", entry.receiver.asBinder());
+            record.putInt("uid", entry.uid);
+            record.putInt("pid", entry.pid);
+            record.putString("package", entry.pkg);
+            saved.putBundle(Integer.toString(index++), record);
+            unregister(entry.receiver, entry.pid, entry.pkg);
+        }
+        callbacks.kill();
+        callExecutor.shutdownNow();
+        return saved;
+    }
+
+    void restore(Bundle saved) {
+        if (saved == null) return;
+        for (String key : saved.keySet()) {
+            Bundle record = saved.getBundle(key);
+            if (record == null) continue;
+            IBinder binder = record.getBinder("binder");
+            int uid = record.getInt("uid");
+            String pkg = record.getString("package");
+            if (binder == null || !binder.isBinderAlive() || pkg == null || !AccessPolicy.allowsLegacy(uid)) continue;
+            register(ISuperLyricReceiver.Stub.asInterface(binder), uid, record.getInt("pid"), pkg, AccessPolicy.supportsFullLegacyLyric(pkg, uid));
         }
     }
 }

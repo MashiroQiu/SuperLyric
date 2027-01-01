@@ -39,7 +39,9 @@ import com.hchen.superlyricx.plugin.ipc.PluginIpcProtocol
 import com.hchen.superlyricx.service.config.EngineSettings
 import com.hchen.superlyricx.service.config.SlxLog
 import com.hchen.superlyricx.service.config.SlxPrefs
-import io.github.libxposed.api.XposedModuleInterface
+import io.github.libxposed.api.XposedInterface
+import android.content.Intent
+import android.os.Bundle
 import java.lang.reflect.Method
 
 /**
@@ -56,12 +58,13 @@ class SuperLyricSystemService(
     private val forceDebugLog: Boolean = false,
 ) {
 
-    fun install(param: XposedModuleInterface.SystemServerStartingParam) {
+    fun install(cl: ClassLoader, module: XposedInterface, saved: Map<String, Any>?) {
         sForceDebugLog = forceDebugLog
         if (forceDebugLog) {
             HookConfig.setLogLevel(HookConfig.LOG_D)
         }
-        val cl = param.classLoader
+        val endpoints = ReloadEndpoints(module, saved)
+        sEndpoints = endpoints
         AudioCapturePolicyHook.installInSystemServer(cl) { sCachedSettings.hookCaptureBypassEnabled }
 
         hook("com.android.server.am.ActivityManagerService", cl) {
@@ -84,21 +87,7 @@ class SuperLyricSystemService(
                         return@after
                     }
                     ensureCoreInitialized(ams, context)
-                    val runtime = sRuntime ?: return@after
-                    if (!sListenerRegistered) {
-                        try {
-                            val listener = SystemPlayStateListener(context, runtime)
-                            runtime.setSystemPlayStateListener(listener)
-                            if (listener.register()) {
-                                sListenerRegistered = true
-                                SlxLog.i(TAG, "SuperLyricX MediaSession listener registered")
-                            } else {
-                                SlxLog.e(TAG, "SuperLyricX initialized, but MediaSession listener failed", null)
-                            }
-                        } catch (t: Throwable) {
-                            SlxLog.e(TAG, "Failed to register SystemPlayStateListener", t)
-                        }
-                    }
+                    startListener(context)
                 }
             }
 
@@ -131,24 +120,22 @@ class SuperLyricSystemService(
                         val level = AccessPolicy.levelForUid(uid)
                         var exposedLegacy = false
                         var exposedV4 = false
-                        if (level.allowsLegacy()) {
-                            sLegacyService?.let {
-                                filtered[AccessPolicy.LEGACY_SERVICE] = it
+                        if (sRuntime != null) {
+                            if (level.allowsLegacy()) {
+                                filtered[AccessPolicy.LEGACY_SERVICE] = endpoints.legacy()
                                 exposedLegacy = true
                             }
-                        }
-                        if (level.allowsV4()) {
-                            sV4Service?.let {
-                                filtered[AccessPolicy.V4_SERVICE] = it
+                            if (level.allowsV4()) {
+                                filtered[AccessPolicy.V4_SERVICE] = endpoints.v4()
                                 exposedV4 = true
                             }
-                        }
-                        if (AccessPolicy.isModuleUid(uid)) {
-                            sStatusService?.let { filtered[SlxPrefs.STATUS_SERVICE_NAME] = it }
+                            if (AccessPolicy.isModuleUid(uid)) {
+                                filtered[SlxPrefs.STATUS_SERVICE_NAME] = endpoints.status()
+                            }
                         }
                         val coord = sRuntime?.pluginCoordinator
                         if (coord != null && coord.allowsPluginBridgeForUid(uid)) {
-                            filtered[PluginIpcProtocol.PLUGIN_BRIDGE_SERVICE_NAME] = coord.appPluginBridgeBinder
+                            filtered[PluginIpcProtocol.PLUGIN_BRIDGE_SERVICE_NAME] = endpoints.plugins()
                         }
                         SlxLog.d(
                             TAG,
@@ -242,9 +229,65 @@ class SuperLyricSystemService(
                 }
             }
         }
+
+        // AMS.systemReady runs only once. On an update attach to the existing AMS instead.
+        saved?.get("ams")?.let { ams ->
+            val context = Reflect.getObjectFieldIfExists(ams, "mContext") as Context
+            ensureCoreInitialized(ams, context, saved["runtime"] as? Bundle)
+            if (sRuntime != null) {
+                startListener(context)
+                runCatching {
+                    context.sendBroadcast(Intent("com.hchen.superlyricx.SERVICE_READY")
+                        .setPackage("com.android.systemui")
+                        .addFlags(Intent.FLAG_RECEIVER_REGISTERED_ONLY))
+                }.onFailure { SlxLog.w(TAG, "Could not notify SystemUI after reload", it) }
+            }
+        }
     }
 
     companion object {
+        private lateinit var sEndpoints: ReloadEndpoints
+        private var sAms: Any? = null
+
+        @JvmStatic
+        fun retire(): Map<String, Any> {
+            val state = sEndpoints.retire()
+            val runtime = synchronized(this) {
+                sAms?.let { state["ams"] = it }
+                sRuntime.also { sRuntime = null }
+            }
+            sPrefsChangeListener?.let {
+                try {
+                    PrefsTool.prefs(SlxPrefs.PREFS_NAME).unregisterOnSharedPreferenceChangeListener(it)
+                } catch (error: RuntimeException) {
+                    SlxLog.w(TAG, "Failed to unregister remote prefs listener", error)
+                }
+            }
+            sPrefsChangeListener = null
+            runtime?.let { state["runtime"] = it.retireAndSave() }
+            AccessPolicy.closeForReload()
+            return state
+        }
+
+        @Synchronized
+        private fun startListener(context: Context) {
+            val runtime = sRuntime ?: return
+            if (!sListenerRegistered) {
+                try {
+                    val listener = SystemPlayStateListener(context, runtime)
+                    runtime.setSystemPlayStateListener(listener)
+                    if (listener.register()) {
+                        sListenerRegistered = true
+                        SlxLog.i(TAG, "SuperLyricX MediaSession listener registered")
+                    } else {
+                        SlxLog.e(TAG, "SuperLyricX initialized, but MediaSession listener failed", null)
+                    }
+                } catch (t: Throwable) {
+                    SlxLog.e(TAG, "Failed to register SystemPlayStateListener", t)
+                }
+            }
+        }
+
         private const val TAG = "SLX-SystemService"
 
         @Volatile
@@ -257,15 +300,6 @@ class SuperLyricSystemService(
         private var sRuntime: LyricRuntime? = null
 
         @Volatile
-        private var sLegacyService: SuperLyricService? = null
-
-        @Volatile
-        private var sV4Service: SuperLyricV4Service? = null
-
-        @Volatile
-        private var sStatusService: SuperLyricXStatusService? = null
-
-        @Volatile
         private var sCachedSettings: EngineSettings = EngineSettings()
 
         @Volatile
@@ -276,7 +310,8 @@ class SuperLyricSystemService(
         private val sBindUid = ThreadLocal<Int>()
 
         @Synchronized
-        private fun ensureCoreInitialized(ams: Any, context: Context) {
+        private fun ensureCoreInitialized(ams: Any, context: Context, saved: Bundle? = null) {
+            sAms = ams
             try {
                 AccessPolicy.initialize(context)
             } catch (t: Throwable) {
@@ -289,12 +324,13 @@ class SuperLyricSystemService(
                 val runtime = LyricRuntime(ams, context)
                 runtime.setSettingsSupplier { sCachedSettings }
                 runtime.reloadPlugins()
+                if (saved != null) runtime.restoreForReload(saved)
+                sEndpoints.publish(
+                    SuperLyricService(runtime), SuperLyricV4Service(runtime),
+                    SuperLyricXStatusService(runtime) { configJson -> reloadSettings(configJson) },
+                    runtime.pluginCoordinator.appPluginBridgeBinder,
+                )
                 sRuntime = runtime
-                sLegacyService = SuperLyricService(runtime)
-                sV4Service = SuperLyricV4Service(runtime)
-                sStatusService = SuperLyricXStatusService(runtime) { configJson ->
-                    reloadSettings(configJson)
-                }
                 SlxLog.i(TAG, "SuperLyricX core runtime and dual Binder facades ready (debug=$sForceDebugLog)")
             } catch (t: Throwable) {
                 SlxLog.e(TAG, "Failed to initialize SuperLyricX core runtime", t)

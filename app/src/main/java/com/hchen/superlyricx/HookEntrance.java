@@ -24,6 +24,11 @@ package com.hchen.superlyricx;
 import static com.hchen.hooktool.config.HookConfig.LOG_D;
 
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.os.Bundle;
+import androidx.annotation.Nullable;
+import java.util.HashMap;
+import java.util.Map;
 
 import androidx.annotation.NonNull;
 
@@ -46,6 +51,10 @@ import java.util.Set;
  */
 public final class HookEntrance extends ModuleEntrance {
     private static final String TAG = "SuperLyricX";
+
+    private boolean systemServer;
+    private final Map<String, ApplicationInfo> packages = new HashMap<>();
+    private final Map<String, ClassLoader> loaders = new HashMap<>();
 
     @Override
     public void loadConfig() {
@@ -71,7 +80,8 @@ public final class HookEntrance extends ModuleEntrance {
     public void handleSystemServerStarting(@NonNull SystemServerStartingParam param) {
         super.handleSystemServerStarting(param);
         ModuleData.setClassLoader(param.getClassLoader());
-        new SuperLyricSystemService(BuildConfig.DEBUG).install(param);
+        systemServer = true;
+        new SuperLyricSystemService(BuildConfig.DEBUG).install(param.getClassLoader(), this, null);
     }
 
     @Override
@@ -80,24 +90,49 @@ public final class HookEntrance extends ModuleEntrance {
         String pkg = param.getPackageName();
         if ("android".equals(pkg) || BuildConfig.APPLICATION_ID.equals(pkg)) return;
 
-        ModuleData.setClassLoader(param.getClassLoader());
-        ClassLoader hostCl = HookEntrance.class.getClassLoader();
-        if (hostCl != null && param.getApplicationInfo() != null) {
-            AppHookPluginLoader.loadForPackage(
-                this,
-                pkg,
-                param.getApplicationInfo().processName != null ? param.getApplicationInfo().processName : pkg,
-                param.getClassLoader(),
-                param.getApplicationInfo(),
-                hostCl,
-                BuildConfig.VERSION_CODE
-            );
-        }
+        ApplicationInfo info = param.getApplicationInfo();
+        if (info != null) loadPlugins(pkg, info, param.getClassLoader());
+    }
+
+    private void loadPlugins(String pkg, ApplicationInfo info, ClassLoader loader) {
+        packages.put(pkg, info);
+        loaders.put(pkg, loader);
+        ModuleData.setClassLoader(loader);
+        ClassLoader host = HookEntrance.class.getClassLoader();
+        if (host != null) AppHookPluginLoader.loadForPackage(this, pkg,
+            info.processName != null ? info.processName : pkg, loader, info, host, BuildConfig.VERSION_CODE);
     }
 
     @Override
     public boolean isHotReloadingAllowed(@NonNull String packageName) {
-        return false;
+        return android.os.Looper.myLooper() != android.os.Looper.getMainLooper();
+    }
+
+    @NonNull
+    @Override
+    public Map<String, Object> handleHotReloading(@Nullable Bundle extras) {
+        Map<String, Object> state = new HashMap<>();
+        if (systemServer) {
+            state.put("slx.system", SuperLyricSystemService.retire());
+        } else {
+            state.put("slx.apps", new HashMap<>(packages));
+            state.put("slx.loaders", new HashMap<>(loaders));
+        }
+        return state;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public void handleHotReloaded(@NonNull HotReloadedParam param, @NonNull ClassLoader loader) {
+        Map<String, Object> state = (Map<String, Object>) param.getSavedInstanceState();
+        if (state.get("slx.system") instanceof Map<?, ?> system) {
+            systemServer = true;
+            new SuperLyricSystemService(BuildConfig.DEBUG).install(loader, this, (Map<String, Object>) system);
+        } else {
+            Map<String, ClassLoader> saved = (Map<String, ClassLoader>) state.get("slx.loaders");
+            Map<String, ApplicationInfo> apps = (Map<String, ApplicationInfo>) state.get("slx.apps");
+            apps.forEach((pkg, info) -> loadPlugins(pkg, info, saved.get(pkg)));
+        }
     }
 
     private static int readRemoteLogLevel() {

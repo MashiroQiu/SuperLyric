@@ -27,6 +27,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.media.MediaMetadata;
 import android.media.session.PlaybackState;
+import android.os.Bundle;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.text.TextUtils;
@@ -265,6 +266,72 @@ public final class LyricRuntime {
 
     public void setSettingsSupplier(@NonNull Supplier<EngineSettings> supplier) {
         this.mSettingsSupplier = supplier;
+    }
+
+    private volatile boolean mRetired;
+    private byte[] mPendingNativeFrame;
+    private String mPendingPublisher;
+    private int mPendingPid;
+
+    Bundle retireAndSave() {
+        mRetired = true;
+        Bundle state = new Bundle();
+        synchronized (mLock) {
+            String active = mActivePublisher;
+            Session session = active == null ? null : mSessions.get(active);
+            if (session != null && session.nativePublished && session.fullLyric && session.lyric != null) {
+                long position = Math.max(0L, mTracker.positionNow());
+                State snapshot = buildStateLocked(session, session.lyric.indexAt(position), position);
+                state.putByteArray("nativeFrame", encode(Frame.full(session.lyric, snapshot, active)));
+                state.putString("active", active);
+                state.putInt("pid", session.publishingPid);
+            }
+        }
+        if (mPlayStateListener != null) mPlayStateListener.closeForReload();
+        mPluginCoordinator.closeForReload();
+        mUniversalEngine.closeForReload();
+        mTracker.closeForReload();
+        mStopConfirmer.shutdownNow();
+        mDeathNotifier.shutdownNow();
+        mBroadcastExecutor.shutdownNow();
+        mFrameExecutor.shutdownNow();
+        if (mCacheStore != null) mCacheStore.closeForReload();
+
+        state.putBundle("frames", mFrames.retire());
+        state.putBundle("receivers", mReceivers.retire());
+        Bundle publishers = new Bundle();
+        mNativePublisherPids.forEach((pkg, pids) ->
+            publishers.putIntArray(pkg, pids.stream().mapToInt(Integer::intValue).toArray()));
+        state.putBundle("publishers", publishers);
+        state.putStringArray("disabled", mDisabledPlayStatePackages.toArray(new String[0]));
+        return state;
+    }
+
+    // Rebuild playback from live MediaSessions. Never replay a cached song from a previous player.
+    void restoreForReload(Bundle state) {
+        mFrames.restore(state.getBundle("frames"));
+        mReceivers.restore(state.getBundle("receivers"));
+        Bundle publishers = state.getBundle("publishers");
+        if (publishers == null) return;
+        for (String pkg : publishers.keySet()) {
+            int[] pids = publishers.getIntArray(pkg);
+            if (pids == null) continue;
+            int uid = resolveUidForPackage(pkg);
+            for (int pid : pids) {
+                if (pkg.equals(packageNameForPid(pid))) ensureNativePublisher(pid, pkg, uid);
+            }
+        }
+        String active = state.getString("active");
+        int pid = state.getInt("pid");
+        if (active != null && isNativePublisherProcess(active, pid)) {
+            mPendingNativeFrame = state.getByteArray("nativeFrame");
+            mPendingPublisher = active;
+            mPendingPid = pid;
+        }
+        String[] disabled = state.getStringArray("disabled");
+        if (disabled != null) {
+            for (String pkg : disabled) if (isNativePublisher(pkg)) mDisabledPlayStatePackages.add(pkg);
+        }
     }
 
     public void setSystemPlayStateListener(@Nullable SystemPlayStateListener listener) {
@@ -725,11 +792,13 @@ public final class LyricRuntime {
 
     public void onNotificationPosted(@NonNull String packageName, @Nullable String title,
                                      @Nullable String text, @Nullable String subText) {
+        if (mRetired) return;
         if (packageName.isEmpty() || isPackageBlacklisted(packageName)) return;
         mNotificationCache.put(packageName, new NotifSnapshot(title, text, subText));
     }
 
     public void onSystemMetadataChanged(@NonNull String packageName, @Nullable MediaMetadata metadata) {
+        if (mRetired) return;
         if (metadata == null || packageName.isEmpty()
             || isSystemPlayStateListenerDisabled(packageName)
             || isPackageBlacklisted(packageName)) return;
@@ -758,7 +827,24 @@ public final class LyricRuntime {
                 ? extrapolatePlaybackPositionMs(session.playbackState) : -1L;
         }
 
-        if (isNativePublisher(packageName)) return;
+        if (isNativePublisher(packageName)) {
+            // A native publisher may only send a full document at track start. Reuse it once,
+            // only after fresh metadata confirms the same track and the original PID is alive.
+            byte[] pending;
+            int pid;
+            synchronized (mLock) {
+                if (mPendingNativeFrame == null || !packageName.equals(mPendingPublisher)) return;
+                pending = mPendingNativeFrame;
+                mPendingNativeFrame = null;
+                pid = mPendingPid;
+                Session current = mSessions.get(packageName);
+                if (current == null || current.lyric != null || !packageName.equals(mActivePublisher)
+                    || title == null || title.trim().isEmpty() || !isNativePublisherProcess(packageName, pid)) return;
+            }
+            // publishFrame checks the restored title and duration against this session.
+            publishFrame(pid, packageName, resolveUidForPackage(packageName), pending);
+            return;
+        }
 
         NotifSnapshot notif = mNotificationCache.get(packageName);
         MediaSnapshot snap = new MediaSnapshot(
@@ -784,6 +870,7 @@ public final class LyricRuntime {
     }
 
     public void onSystemPlaybackStateChanged(@NonNull String packageName, @NonNull PlaybackState state) {
+        if (mRetired) return;
         if (packageName.isEmpty()
             || isSystemPlayStateListenerDisabled(packageName)
             || isPackageBlacklisted(packageName)) return;
@@ -859,6 +946,7 @@ public final class LyricRuntime {
     }
 
     public void onSystemSessionDestroyed(@NonNull String packageName) {
+        if (mRetired) return;
         if (packageName.isEmpty()) return;
         mUniversalEngine.onPlaybackPausedOrStopped(packageName);
         synchronized (mLock) {
@@ -870,6 +958,7 @@ public final class LyricRuntime {
     }
 
     public void onProcessDied(@NonNull String packageName, int pid) {
+        if (mRetired) return;
         if (packageName.isEmpty()) return;
         boolean wasNative = isNativePublisherProcess(packageName, pid);
         boolean lastNativePid = wasNative && removeNativePublisherProcess(packageName, pid);
@@ -1077,6 +1166,7 @@ public final class LyricRuntime {
     // ---- Internal helpers ----
 
     private void onLineAdvanced(int newIndex, long positionMs) {
+        if (mRetired) return;
         String activePackage;
         Lyric lyric;
         int index = Math.max(0, newIndex);

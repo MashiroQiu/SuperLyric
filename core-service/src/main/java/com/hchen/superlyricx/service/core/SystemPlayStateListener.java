@@ -62,7 +62,7 @@ public final class SystemPlayStateListener {
     private final MediaSessionManager.OnActiveSessionsChangedListener mListener = this::onActiveSessionsChanged;
 
     private void onActiveSessionsChanged(@Nullable List<MediaController> controllers) {
-        if (controllers == null) return;
+        if (retired || controllers == null) return;
         long token = Binder.clearCallingIdentity();
         try {
             List<Map.Entry<MediaController, MediaControllerCallback>> toUnregister;
@@ -177,7 +177,7 @@ public final class SystemPlayStateListener {
             controller.registerCallback(callback, mCallbackHandler);
             MediaControllerCallback previous;
             synchronized (mCallbacks) {
-                previous = mCallbacks.putIfAbsent(controller, callback);
+                previous = retired ? callback : mCallbacks.putIfAbsent(controller, callback);
             }
             if (previous != null) {
                 try {
@@ -234,5 +234,28 @@ public final class SystemPlayStateListener {
             if (pkg == null || mRuntime.isSystemPlayStateListenerDisabled(pkg)) return;
             mRuntime.onSystemSessionDestroyed(pkg);
         }
+    }
+
+    private volatile boolean retired;
+
+    void closeForReload() {
+        retired = true;
+        if (mMediaSessionManager != null) {
+            try {
+                mMediaSessionManager.removeOnActiveSessionsChangedListener(mListener);
+            } catch (RuntimeException ignored) { }
+        }
+        Map<MediaController, MediaControllerCallback> callbacks;
+        synchronized (mCallbacks) {
+            callbacks = new java.util.HashMap<>(mCallbacks);
+            mCallbacks.clear();
+        }
+        callbacks.forEach((controller, callback) -> {
+            try {
+                controller.unregisterCallback(callback);
+            } catch (RuntimeException ignored) { }
+        });
+        mCallbackHandler.removeCallbacksAndMessages(null);
+        mCallbackHandler.getLooper().quitSafely();
     }
 }

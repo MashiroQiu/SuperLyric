@@ -23,6 +23,7 @@ package com.hchen.superlyricx.service.core;
 
 import android.os.DeadObjectException;
 import android.os.IBinder;
+import android.os.Bundle;
 
 import androidx.annotation.NonNull;
 
@@ -51,10 +52,16 @@ final class FrameBroadcaster {
     static final int REGISTER_QUOTA = 3;
 
     private static final class Entry {
+        final int uid;
+        final int pid;
+        final String pkg;
         final ILyricFrameListener listener;
         final IBinder.DeathRecipient deathRecipient;
 
-        Entry(ILyricFrameListener listener, IBinder.DeathRecipient deathRecipient) {
+        Entry(ILyricFrameListener listener, IBinder.DeathRecipient deathRecipient, int uid, int pid, String pkg) {
+            this.uid = uid;
+            this.pid = pid;
+            this.pkg = pkg;
             this.listener = listener;
             this.deathRecipient = deathRecipient;
         }
@@ -90,7 +97,7 @@ final class FrameBroadcaster {
                 }
                 SlxLog.i(TAG, "v4 listener died: " + binder);
             };
-            entry = new Entry(listener, deathRecipient);
+            entry = new Entry(listener, deathRecipient, uid, pid, pkg);
             listeners.put(binder, entry);
         }
 
@@ -221,6 +228,34 @@ final class FrameBroadcaster {
             }
         } catch (Throwable t) {
             return true;
+        }
+    }
+    Bundle retire() {
+        Bundle saved = new Bundle();
+        int index = 0;
+        for (Entry entry : listeners.values()) {
+            Bundle record = new Bundle();
+            record.putBinder("binder", entry.listener.asBinder());
+            record.putInt("uid", entry.uid);
+            record.putInt("pid", entry.pid);
+            record.putString("package", entry.pkg);
+            saved.putBundle(Integer.toString(index++), record);
+            unregister(entry.listener, entry.pid, entry.pkg);
+        }
+        callExecutor.shutdownNow();
+        return saved;
+    }
+
+    void restore(Bundle saved) {
+        if (saved == null) return;
+        for (String key : saved.keySet()) {
+            Bundle record = saved.getBundle(key);
+            if (record == null) continue;
+            IBinder binder = record.getBinder("binder");
+            int uid = record.getInt("uid");
+            String pkg = record.getString("package");
+            if (binder == null || !binder.isBinderAlive() || pkg == null || !AccessPolicy.allowsV4(uid)) continue;
+            register(ILyricFrameListener.Stub.asInterface(binder), uid, record.getInt("pid"), pkg);
         }
     }
 }

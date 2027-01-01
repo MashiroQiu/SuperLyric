@@ -53,6 +53,10 @@ class LyricCacheStore @JvmOverloads constructor(
     private val writeLock = Any()
     private val writeCounter = AtomicInteger(0)
 
+    fun closeForReload() {
+        writeExecutor.shutdownNow()
+    }
+
     private val writeExecutor = ThreadPoolExecutor(
         1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(32),
         { runnable -> Thread(runnable, "SLX-CacheWrite").apply { isDaemon = true } },

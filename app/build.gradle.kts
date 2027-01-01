@@ -116,8 +116,8 @@ android {
         applicationId = "com.hchen.superlyricx"
         minSdk = 30
         targetSdk = 37
-        versionCode = 2027010100
-        versionName = "1.0.0"
+        versionCode = 2027010101
+        versionName = "1.0.0-api102-r1"
         buildConfigField("String", "BUILD_HASH", "\"$buildHash\"")
 
         ndk {
