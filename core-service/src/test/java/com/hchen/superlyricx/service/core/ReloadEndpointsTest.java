@@ -102,6 +102,7 @@ class ReloadEndpointsTest {
         assertEquals(FrameBroadcaster.REGISTER_OK, first.register(listener, 1000, 42, "com.android.systemui"));
         try (var bundles = mockConstruction(Bundle.class)) {
             Bundle state = first.retire();
+            assertEquals(2, bundles.constructed().size());
             assertFalse(first.isRegistered(listener));
             ArgumentCaptor<Bundle> record = ArgumentCaptor.forClass(Bundle.class);
             verify(state).putBundle(eq("0"), record.capture());
