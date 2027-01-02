@@ -477,6 +477,109 @@ class PluginEngineIntegrationTest {
         }
     }
 
+    private val silentHook = object : PluginDispatchGateway {
+        override fun hasResolverForPackage(packageName: String) = false
+        override fun appHookAutoHoldForPackage(packageName: String) =
+            AppHookAutoHold("hook", "Sample Hook", 0, 3500L, TimeoutPolicy.STAY_SILENT)
+        override fun resolveTrack(trackEpoch: Long, snapshot: TrackSnapshot): PluginResolveOutcome =
+            error("APP_HOOK must not invoke resolver IPC")
+    }
+
+    private val home = MediaSnapshot(
+        packageName = "example.player.first", title = "Daylight", artist = "Artist A",
+        durationMs = 287085L, timestampMs = 1000L,
+    )
+
+    private fun submitHome(engine: UniversalLyricEngine) {
+        engine.onMediaSnapshot(home)
+        assertTrue(engine.onPluginSubmittedLyric(
+            home.packageName, "hook", "Sample Hook", 0,
+            pluginDoc("Daylight").copy(artist = "Artist A", durationMs = 287000L),
+            SubmitOptions(offsetMs = 75L),
+        ))
+    }
+
+    @Test
+    fun restoresPluginLyricsAfterConcurrentPlayerAndAfterTrackRoundTrip() {
+        val online = CountingOnlineProvider(coreDoc())
+        val resolved = mutableListOf<Pair<LyricDoc, EngineLyricSource>>()
+        val engine = buildEngine(online, silentHook, resolved)
+        try {
+            submitHome(engine)
+            engine.onMediaSnapshot(home.copy(packageName = "example.player.second", title = "Track C"))
+            assertEquals(1, resolved.size)
+            engine.onMediaSnapshot(home.copy(positionMs = 65748L))
+            assertEquals(2, resolved.size)
+            engine.onMediaSnapshot(home.copy(title = "Track B", artist = "Other", durationMs = 313235L))
+            assertEquals(2, resolved.size)
+            engine.onMediaSnapshot(home.copy(durationMs = 287000L))
+            assertEquals(3, resolved.size)
+            assertEquals("Daylight", resolved.last().first.title)
+            assertEquals(EngineLyricSource.PLUGIN, resolved.last().second)
+            assertEquals(EngineResolutionState.MATCHED, engine.currentStatus().resolutionState)
+            assertEquals(75L, engine.currentStatus().offsetMs)
+            assertEquals(0, online.calls.get())
+        } finally {
+            engine.closeForReload()
+        }
+    }
+
+    @Test
+    fun restoresWhenDurationArrivesLateAndPrefersNewSubmissions() {
+        val online = CountingOnlineProvider(coreDoc())
+        val resolved = mutableListOf<Pair<LyricDoc, EngineLyricSource>>()
+        val engine = buildEngine(online, silentHook, resolved)
+        try {
+            submitHome(engine)
+            engine.onMediaSnapshot(home.copy(title = "Other", mediaId = "other", durationMs = 142000L))
+            engine.onMediaSnapshot(home.copy(mediaId = "first", durationMs = 0L))
+            assertEquals(1, resolved.size)
+            engine.onMediaSnapshot(home.copy(mediaId = "first"))
+            assertEquals(2, resolved.size)
+            assertTrue(engine.onPluginSubmittedLyric(
+                home.packageName, "hook", "Sample Hook", 0,
+                pluginDoc(home.title!!).copy(artist = "Artist A", durationMs = 287000L, lyricId = "fresh"),
+                SubmitOptions(offsetMs = 150L),
+            ))
+            engine.onMediaSnapshot(home.copy(mediaId = "different"))
+            assertEquals(3, resolved.size)
+            engine.onMediaSnapshot(home.copy(mediaId = "first"))
+            assertEquals("fresh", resolved.last().first.lyricId)
+            assertEquals(150L, engine.currentStatus().offsetMs)
+            assertEquals(4, resolved.size)
+            engine.onSessionCleared(home.packageName)
+            engine.onMediaSnapshot(home.copy(mediaId = "first"))
+            assertEquals(4, resolved.size)
+            assertEquals(0, online.calls.get())
+        } finally {
+            engine.closeForReload()
+        }
+    }
+
+    @Test
+    fun neverReplaysSameTitleForAnotherArtistOrAfterWithdrawal() {
+        val online = CountingOnlineProvider(coreDoc())
+        val resolved = mutableListOf<Pair<LyricDoc, EngineLyricSource>>()
+        val engine = buildEngine(online, silentHook, resolved)
+        try {
+            submitHome(engine)
+            val other = home.copy(title = "Track B", durationMs = 313235L)
+            engine.onMediaSnapshot(other)
+            engine.onMediaSnapshot(home.copy(artist = "Other"))
+            assertEquals(1, resolved.size)
+            engine.onMediaSnapshot(other)
+            engine.onMediaSnapshot(home)
+            engine.onPluginWithdrewLyric(home.packageName, "hook")
+            val before = resolved.size
+            engine.onMediaSnapshot(other)
+            engine.onMediaSnapshot(home)
+            assertEquals(before, resolved.size)
+            assertEquals(0, online.calls.get())
+        } finally {
+            engine.closeForReload()
+        }
+    }
+
     private fun buildEngine(
         online: CountingOnlineProvider,
         gateway: PluginDispatchGateway?,

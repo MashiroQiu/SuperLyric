@@ -24,6 +24,7 @@ package com.hchen.superlyricx.service.core;
 import android.content.Context;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
+import android.media.session.MediaSession;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Binder;
@@ -39,7 +40,6 @@ import com.hchen.superlyricx.service.config.SlxLog;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -55,7 +55,7 @@ public final class SystemPlayStateListener {
     @Nullable
     private final MediaSessionManager mMediaSessionManager;
     @NonNull
-    private final ConcurrentHashMap<MediaController, MediaControllerCallback> mCallbacks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<MediaSession.Token, MediaControllerCallback> mCallbacks = new ConcurrentHashMap<>();
     @NonNull
     private final Handler mCallbackHandler;
 
@@ -65,37 +65,30 @@ public final class SystemPlayStateListener {
         if (retired || controllers == null) return;
         long token = Binder.clearCallingIdentity();
         try {
-            List<Map.Entry<MediaController, MediaControllerCallback>> toUnregister;
-            List<MediaController> toRegister;
-            Set<String> previousPackages = new HashSet<>();
+            Set<String> disappearedPackages = new HashSet<>();
             Set<String> currentPackages = new HashSet<>();
-            synchronized (mCallbacks) {
-                toUnregister = new ArrayList<>(mCallbacks.entrySet());
-                for (MediaController oldController : mCallbacks.keySet()) {
-                    String pkg = oldController.getPackageName();
-                    if (!TextUtils.isEmpty(pkg)) previousPackages.add(pkg);
-                }
-                mCallbacks.clear();
-                toRegister = new ArrayList<>(controllers);
-                for (MediaController controller : toRegister) {
-                    String pkg = controller.getPackageName();
-                    if (!TextUtils.isEmpty(pkg)) currentPackages.add(pkg);
-                }
+            Set<MediaSession.Token> incoming = new HashSet<>();
+            for (MediaController controller : controllers) {
+                incoming.add(controller.getSessionToken());
+                currentPackages.add(controller.getPackageName());
             }
-            for (Map.Entry<MediaController, MediaControllerCallback> entry : toUnregister) {
-                try {
-                    entry.getKey().unregisterCallback(entry.getValue());
-                } catch (Throwable ignored) {
-                }
+            // Reordering the session list creates new wrappers for existing tokens.
+            // Keep the subscriptions and clocks for all sessions still in the list.
+            for (MediaSession.Token id : mCallbacks.keySet()) {
+                if (incoming.contains(id)) continue;
+                MediaControllerCallback old = mCallbacks.remove(id);
+                if (old == null) continue;
+                disappearedPackages.add(old.mController.getPackageName());
+                old.unregister();
             }
-            for (String disappeared : previousPackages) {
-                if (!currentPackages.contains(disappeared)
+            for (String disappeared : disappearedPackages) {
+                if (!TextUtils.isEmpty(disappeared) && !currentPackages.contains(disappeared)
                     && !mRuntime.isSystemPlayStateListenerDisabled(disappeared)) {
                     mRuntime.onSystemSessionDestroyed(disappeared);
                 }
             }
-            for (MediaController controller : toRegister) {
-                registerMediaControllerCallback(controller);
+            for (MediaController controller : controllers) {
+                registerMediaControllerCallback(controller, true);
             }
         } finally {
             Binder.restoreCallingIdentity(token);
@@ -119,7 +112,7 @@ public final class SystemPlayStateListener {
         long token = Binder.clearCallingIdentity();
         try {
             for (MediaController controller : mMediaSessionManager.getActiveSessions(null)) {
-                registerMediaControllerCallback(controller);
+                registerMediaControllerCallback(controller, false);
             }
             mMediaSessionManager.addOnActiveSessionsChangedListener(mListener, null, mCallbackHandler);
             return true;
@@ -135,16 +128,16 @@ public final class SystemPlayStateListener {
         if (mMediaSessionManager == null || mRuntime.isSystemPlayStateListenerDisabled(packageName)) return;
         long token = Binder.clearCallingIdentity();
         try {
-            for (Map.Entry<MediaController, MediaControllerCallback> entry : mCallbacks.entrySet()) {
-                MediaController controller = entry.getKey();
+            for (MediaControllerCallback callback : mCallbacks.values()) {
+                MediaController controller = callback.mController;
                 if (TextUtils.equals(controller.getPackageName(), packageName)) {
-                    mCallbackHandler.post(entry.getValue()::syncLatest);
+                    mCallbackHandler.post(callback::syncLatest);
                     return;
                 }
             }
             for (MediaController controller : mMediaSessionManager.getActiveSessions(null)) {
                 if (TextUtils.equals(controller.getPackageName(), packageName)) {
-                    registerMediaControllerCallback(controller);
+                    registerMediaControllerCallback(controller, false);
                     return;
                 }
             }
@@ -155,26 +148,22 @@ public final class SystemPlayStateListener {
         }
     }
 
-    private void registerMediaControllerCallback(@NonNull MediaController controller) {
+    private void registerMediaControllerCallback(@NonNull MediaController controller, boolean joining) {
+        MediaSession.Token id = controller.getSessionToken();
+        if (retired || mCallbacks.containsKey(id)) return;
         long token = Binder.clearCallingIdentity();
         try {
             MediaControllerCallback callback = new MediaControllerCallback(controller);
-            synchronized (mCallbacks) {
-                if (mCallbacks.containsKey(controller)) return;
-            }
             controller.registerCallback(callback, mCallbackHandler);
             MediaControllerCallback previous;
             synchronized (mCallbacks) {
-                previous = retired ? callback : mCallbacks.putIfAbsent(controller, callback);
+                previous = retired ? callback : mCallbacks.putIfAbsent(id, callback);
             }
             if (previous != null) {
-                try {
-                    controller.unregisterCallback(callback);
-                } catch (Throwable ignored) {
-                }
+                callback.unregister();
                 return;
             }
-            mCallbackHandler.post(callback::syncLatest);
+            mCallbackHandler.post(() -> callback.syncLatest(joining));
         } catch (Throwable t) {
             SlxLog.w(TAG, "Failed to register controller callback for " + controller.getPackageName(), t);
         } finally {
@@ -191,15 +180,25 @@ public final class SystemPlayStateListener {
         }
 
         private boolean isCurrent() {
-            return !retired && mCallbacks.get(mController) == this;
+            return !retired && mCallbacks.get(mController.getSessionToken()) == this;
+        }
+
+        private void unregister() {
+            try {
+                mController.unregisterCallback(this);
+            } catch (RuntimeException ignored) { }
         }
 
         private void syncLatest() {
+            syncLatest(false);
+        }
+
+        private void syncLatest(boolean joining) {
             if (!isCurrent()) return;
             String pkg = mController.getPackageName();
             if (pkg == null || mRuntime.isSystemPlayStateListenerDisabled(pkg)) return;
             try {
-                mRuntime.onSystemSessionSynced(pkg, mController.getPlaybackState(), mController.getMetadata());
+                mRuntime.onSystemSessionSynced(pkg, mController.getPlaybackState(), mController.getMetadata(), joining);
             } catch (Throwable t) {
                 SlxLog.w(TAG, "Failed to sync state for " + pkg, t);
             }
@@ -239,16 +238,12 @@ public final class SystemPlayStateListener {
                 mMediaSessionManager.removeOnActiveSessionsChangedListener(mListener);
             } catch (RuntimeException ignored) { }
         }
-        Map<MediaController, MediaControllerCallback> callbacks;
+        List<MediaControllerCallback> callbacks;
         synchronized (mCallbacks) {
-            callbacks = new java.util.HashMap<>(mCallbacks);
+            callbacks = new ArrayList<>(mCallbacks.values());
             mCallbacks.clear();
         }
-        callbacks.forEach((controller, callback) -> {
-            try {
-                controller.unregisterCallback(callback);
-            } catch (RuntimeException ignored) { }
-        });
+        callbacks.forEach(MediaControllerCallback::unregister);
         mCallbackHandler.removeCallbacksAndMessages(null);
         mCallbackHandler.getLooper().quitSafely();
     }

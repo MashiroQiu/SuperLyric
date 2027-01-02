@@ -61,6 +61,7 @@ import com.hchen.superlyricx.service.config.EngineStatusSnapshot
 import com.hchen.superlyricx.service.config.OffsetCalibrationMethod
 import com.hchen.superlyricx.service.config.OffsetCalibrationState
 import com.hchen.superlyricx.service.config.SlxLog
+import com.hchen.superlyricx.service.plugin.AppHookAutoHold
 import com.hchen.superlyricx.service.plugin.PluginDispatchGateway
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -120,6 +121,7 @@ class UniversalLyricEngine @JvmOverloads constructor(
     private val bluetoothAligner = BluetoothLyricOffsetAligner()
     private val offsetConsensus = OffsetConsensusTracker()
     private val pluginArbitrationLock = Any()
+    private val recentLyrics = RecentPluginLyrics()
     private val calibrationLock = Any()
     // trackEpoch advances only on track switch / session clear / native publisher takeover;
     // captureEpoch also advances on pause/stop so AudioRecord releases immediately without
@@ -179,6 +181,7 @@ class UniversalLyricEngine @JvmOverloads constructor(
         cancelAllCaptures()
         resetPluginTrackState()
         clearPendingCalibration()
+        synchronized(pluginArbitrationLock) { recentLyrics.clear() }
         holdScheduler.shutdownNow()
         audioExecutor.shutdownNow()
         executor.shutdownNow()
@@ -266,7 +269,18 @@ class UniversalLyricEngine @JvmOverloads constructor(
     ): Boolean {
         if (packageName.isBlank() || doc.isEmpty || callback.isNativePublisher(packageName)) return false
         if (settingsProvider().blacklistedPackages.contains(packageName)) return false
-        val kernelDoc = PluginDocConverter.toKernel(doc)
+        return acceptPluginLyric(packageName, pluginId, pluginName, priority, PluginDocConverter.toKernel(doc), options)
+    }
+
+    private fun acceptPluginLyric(
+        packageName: String,
+        pluginId: String,
+        pluginName: String,
+        priority: Int,
+        kernelDoc: LyricDoc,
+        options: SubmitOptions,
+        restoreEpoch: Long? = null,
+    ): Boolean {
         val epochSnapshot: Long
         synchronized(pluginArbitrationLock) {
             if (activePackage.isNotEmpty() && activePackage != packageName) return false
@@ -279,6 +293,14 @@ class UniversalLyricEngine @JvmOverloads constructor(
                 return false
             }
             epochSnapshot = trackEpochSeq.get()
+            val track = latestCleaned?.takeIf { it.packageName == packageName }
+            if (restoreEpoch != null) {
+                if (restoreEpoch != epochSnapshot || activePluginSubmittedEpoch == epochSnapshot ||
+                    track == null || recentLyrics.find(track, pluginId)?.doc !== kernelDoc
+                ) return false
+            } else if (track != null) {
+                recentLyrics.remember(track, pluginId, kernelDoc, options)
+            }
             pendingHoldFuture?.cancel(false)
             pendingHoldFuture = null
             activePluginHoldEpoch = -1L
@@ -357,6 +379,7 @@ class UniversalLyricEngine @JvmOverloads constructor(
             pendingHoldFuture?.cancel(false)
             pendingHoldFuture = null
             activePluginHoldEpoch = -1L
+            recentLyrics.forget(packageName, pluginId)
             activePluginSubmittedEpoch = trackEpochSeq.get()
             activePluginOwnerId = pluginId
             activePluginOwnerPriority = priority
@@ -400,6 +423,9 @@ class UniversalLyricEngine @JvmOverloads constructor(
             if (activePackage != packageName) return
             val owner = activePluginOwnerId
             if (owner != null && owner != pluginId) return
+            latestCleaned?.let { recentLyrics.find(it, pluginId) }?.let {
+                it.options = it.options.copy(offsetMs = offsetMs)
+            }
         }
         callback.onEngineOffsetCalibrated(packageName, offsetMs)
         publishStatus(currentStatus.copy(offsetMs = offsetMs, updatedAtMs = wallClockMs()))
@@ -408,6 +434,7 @@ class UniversalLyricEngine @JvmOverloads constructor(
     fun onPluginWithdrewLyric(packageName: String, pluginId: String) {
         if (packageName.isBlank() || callback.isNativePublisher(packageName)) return
         synchronized(pluginArbitrationLock) {
+            recentLyrics.forget(packageName, pluginId)
             if (activePackage != packageName) return
             val owner = activePluginOwnerId
             if (owner != null && owner != pluginId) return
@@ -480,6 +507,7 @@ class UniversalLyricEngine @JvmOverloads constructor(
         if (packageName.isBlank() || callback.isNativePublisher(packageName)) return false
         val epoch: Long
         synchronized(pluginArbitrationLock) {
+            recentLyrics.forget(packageName, pluginId)
             if (activePackage != packageName) return false
             val owner = activePluginOwnerId
             if (owner != null && owner != pluginId) return false
@@ -623,6 +651,7 @@ class UniversalLyricEngine @JvmOverloads constructor(
     }
 
     fun onSessionCleared(packageName: String) {
+        synchronized(pluginArbitrationLock) { recentLyrics.forget(packageName) }
         cleaner.reset(packageName)
         if (activePackage == packageName) {
             trackEpochSeq.incrementAndGet()
@@ -668,7 +697,6 @@ class UniversalLyricEngine @JvmOverloads constructor(
             bluetoothAligner.reset(null)
             offsetSmoother.reset()
             offsetConsensus.reset()
-            callback.onEngineTrackChanged(pkg)
             SlxLog.d(
                 SlxLog.DIAG_TAG,
                 "Track switched: pkg=$pkg title=\"${cleaned.title}\" artist=\"${cleaned.artist}\"" +
@@ -679,6 +707,13 @@ class UniversalLyricEngine @JvmOverloads constructor(
         }
 
         latestCleaned = cleaned
+        // Some controllers deliver duration or artist after the first frame.
+        // Retry only as metadata arrives, while this hook still owns the hold.
+        val epoch = trackEpochSeq.get()
+        if (activePluginHoldEpoch == epoch) {
+            val hook = pluginGateway?.appHookAutoHoldForPackage(pkg)
+            if (hook != null && hook.pluginId == activePluginOwnerId && restoreHook(epoch, cleaned, hook)) return
+        }
         currentTrackSnapshot()?.let { pluginGateway?.notifyPlaybackState(it) }
 
         // Deterministic zero-capture offset calibration from incoming Bluetooth/AVRCP lyrics.
@@ -750,15 +785,33 @@ class UniversalLyricEngine @JvmOverloads constructor(
         }
     }
 
+    private fun restoreHook(epoch: Long, track: CleanedMetadata, hook: AppHookAutoHold): Boolean {
+        val cached = synchronized(pluginArbitrationLock) {
+            recentLyrics.find(track, hook.pluginId)
+        } ?: return false
+        return acceptPluginLyric(
+            track.packageName, hook.pluginId, hook.pluginName, hook.priority, cached.doc,
+            cached.options.copy(enableCoreOffsetCalibration = false), epoch,
+        )
+    }
+
     private fun triggerResolution(trackEpoch: Long, cleaned: CleanedMetadata, artHash: Long) {
         val pkg = cleaned.packageName
         val gateway = pluginGateway
         val autoHold = gateway?.appHookAutoHoldForPackage(pkg)
         val hasResolver = gateway != null && gateway.hasResolverForPackage(pkg)
 
+        val preferHook = autoHold != null && (!hasResolver || autoHold.priority < gateway.highestResolverPriorityForPackage(pkg))
+
+        // A hook may publish once per track. Restore only the selected hook's own
+        // document, before clearing the receiver. Fresh submissions can replace it.
+        if (preferHook && restoreHook(trackEpoch, cleaned, autoHold)) return
+        if (trackEpochSeq.get() != trackEpoch || activePluginSubmittedEpoch == trackEpoch) return
+        callback.onEngineTrackChanged(pkg)
+
         // Pure APP_HOOK auto-hold (or an APP_HOOK with higher priority than matching resolvers):
         // hold core online/audio resolution immediately in system_server with zero :plugin IPC.
-        if (autoHold != null && (!hasResolver || autoHold.priority < gateway.highestResolverPriorityForPackage(pkg))) {
+        if (preferHook) {
             onPluginHoldTrack(
                 packageName = pkg,
                 pluginId = autoHold.pluginId,

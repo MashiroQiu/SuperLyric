@@ -54,8 +54,7 @@ class PlaybackTracker @JvmOverloads constructor(
     private var lyric: Lyric? = null
 
     private var shownIndex = -1
-    private var running = false
-    private var loopToken = 0L
+    private val advance = Runnable { updateLoop() }
 
     fun setOnProgressAdvanceListener(listener: OnProgressAdvanceListener?) {
         this.listener = listener
@@ -73,19 +72,15 @@ class PlaybackTracker @JvmOverloads constructor(
         }
         handler.post {
             shownIndex = -1
-            if (converted == null) stopLoop()
-            else {
-                dispatchIfNeeded(clock.positionAt(timeSource()))
-                updateLoop()
-            }
+            updateLoop()
         }
     }
 
     fun setOffsetMs(offsetMs: Long) {
+        if (clock.offsetMs == offsetMs) return
         clock.setOffsetMs(offsetMs)
         handler.post {
             shownIndex = -1
-            dispatchIfNeeded(clock.positionAt(timeSource()))
             updateLoop()
         }
     }
@@ -125,7 +120,6 @@ class PlaybackTracker @JvmOverloads constructor(
 
         handler.post {
             if (jumpedBackwards) shownIndex = -1
-            dispatchIfNeeded(clock.positionAt(timeSource()))
             updateLoop()
         }
     }
@@ -136,7 +130,6 @@ class PlaybackTracker @JvmOverloads constructor(
         clock.seekTo(positionMs, now)
         handler.post {
             if (jumpedBackwards) shownIndex = -1
-            dispatchIfNeeded(clock.positionAt(timeSource()))
             updateLoop()
         }
     }
@@ -151,43 +144,28 @@ class PlaybackTracker @JvmOverloads constructor(
         lyric = null
         clock.reset()
         handler.post {
-            running = false
-            loopToken++
+            handler.removeCallbacks(advance)
             shownIndex = -1
         }
     }
 
+    // Schedule a single line boundary. Pause, seek, speed, offset and document
+    // changes all re-arm it. No timer is needed after the last (or only) line.
     private fun updateLoop() {
-        val shouldRun = clock.currentStatus == PlaybackStatus.PLAYING && lyric != null
-        if (shouldRun && !running) {
-            running = true
-            val token = ++loopToken
-            handler.post { runLoop(token) }
-        } else if (!shouldRun) {
-            running = false
-            loopToken++
-        }
-    }
-
-    private fun stopLoop() {
-        running = false
-        loopToken++
-    }
-
-    private fun runLoop(token: Long) {
-        if (!running || token != loopToken) return
-        dispatchIfNeeded(clock.positionAt(timeSource()))
-        if (running && token == loopToken) {
-            handler.postDelayed({ runLoop(token) }, delayUntilNextLine())
-        }
-    }
-
-    private fun delayUntilNextLine(): Long {
-        val lines = lyric?.lines ?: return MAX_LOOP_SLEEP_MS
-        val position = clock.positionAt(timeSource())
-        val index = lyric?.indexAt(position) ?: -1
-        val nextStart = lines.getOrNull(index + 1)?.start ?: return MAX_LOOP_SLEEP_MS
-        return (nextStart - position).coerceIn(LOOP_INTERVAL_MS, MAX_LOOP_SLEEP_MS)
+        handler.removeCallbacks(advance)
+        val current = lyric ?: return
+        val now = timeSource()
+        val position = clock.positionAt(now)
+        dispatchIfNeeded(position)
+        if (clock.currentStatus != PlaybackStatus.PLAYING) return
+        val speed = clock.currentSpeed
+        if (speed <= 0f) return
+        val next = current.lines.getOrNull(current.indexAt(position) + 1) ?: return
+        val target = next.start - clock.offsetMs
+        if (target > maxOf(clock.durationMs, clock.lyricsEndMs)) return
+        val remaining = (target - clock.rawPositionAt(now)).coerceAtLeast(0L)
+        val delay = kotlin.math.ceil(remaining / speed.toDouble()).toLong().coerceIn(1L, MAX_DELAY_MS)
+        handler.postDelayed(advance, delay)
     }
 
     private fun dispatchIfNeeded(positionMs: Long) {
@@ -212,8 +190,7 @@ class PlaybackTracker @JvmOverloads constructor(
     }
 
     private companion object {
-        const val LOOP_INTERVAL_MS = 50L
-        const val MAX_LOOP_SLEEP_MS = 1_000L
+        const val MAX_DELAY_MS = 60L * 60L * 1000L
         const val JUMP_BACK_TOLERANCE_MS = 1_000L
         const val MAX_ANCHOR_AGE_MS = 5 * 60 * 1000L
     }
