@@ -138,19 +138,7 @@ public final class SystemPlayStateListener {
             for (Map.Entry<MediaController, MediaControllerCallback> entry : mCallbacks.entrySet()) {
                 MediaController controller = entry.getKey();
                 if (TextUtils.equals(controller.getPackageName(), packageName)) {
-                    MediaControllerCallback callback = entry.getValue();
-                    mCallbackHandler.post(() -> {
-                        if (mCallbacks.get(controller) != callback) return;
-                        if (mRuntime.isSystemPlayStateListenerDisabled(packageName)) return;
-                        try {
-                            PlaybackState state = controller.getPlaybackState();
-                            if (state != null) mRuntime.onSystemPlaybackStateChanged(packageName, state);
-                            MediaMetadata meta = controller.getMetadata();
-                            if (meta != null) mRuntime.onSystemMetadataChanged(packageName, meta);
-                        } catch (Throwable t) {
-                            SlxLog.w(TAG, "Failed to sync state for " + packageName, t);
-                        }
-                    });
+                    mCallbackHandler.post(entry.getValue()::syncLatest);
                     return;
                 }
             }
@@ -186,17 +174,7 @@ public final class SystemPlayStateListener {
                 }
                 return;
             }
-            mCallbackHandler.post(() -> {
-                if (mCallbacks.get(controller) != callback) return;
-                try {
-                    PlaybackState state = controller.getPlaybackState();
-                    if (state != null) callback.onPlaybackStateChanged(state);
-                    MediaMetadata meta = controller.getMetadata();
-                    if (meta != null) callback.onMetadataChanged(meta);
-                } catch (Throwable t) {
-                    SlxLog.w(TAG, "Initial sync failed for " + controller.getPackageName(), t);
-                }
-            });
+            mCallbackHandler.post(callback::syncLatest);
         } catch (Throwable t) {
             SlxLog.w(TAG, "Failed to register controller callback for " + controller.getPackageName(), t);
         } finally {
@@ -212,9 +190,24 @@ public final class SystemPlayStateListener {
             mController = controller;
         }
 
+        private boolean isCurrent() {
+            return !retired && mCallbacks.get(mController) == this;
+        }
+
+        private void syncLatest() {
+            if (!isCurrent()) return;
+            String pkg = mController.getPackageName();
+            if (pkg == null || mRuntime.isSystemPlayStateListenerDisabled(pkg)) return;
+            try {
+                mRuntime.onSystemSessionSynced(pkg, mController.getPlaybackState(), mController.getMetadata());
+            } catch (Throwable t) {
+                SlxLog.w(TAG, "Failed to sync state for " + pkg, t);
+            }
+        }
+
         @Override
         public void onPlaybackStateChanged(@Nullable PlaybackState state) {
-            if (state == null) return;
+            if (!isCurrent() || state == null) return;
             String pkg = mController.getPackageName();
             if (pkg == null || mRuntime.isSystemPlayStateListenerDisabled(pkg)) return;
             mRuntime.onSystemPlaybackStateChanged(pkg, state);
@@ -222,7 +215,7 @@ public final class SystemPlayStateListener {
 
         @Override
         public void onMetadataChanged(@Nullable MediaMetadata metadata) {
-            if (metadata == null) return;
+            if (!isCurrent() || metadata == null) return;
             String pkg = mController.getPackageName();
             if (pkg == null || mRuntime.isSystemPlayStateListenerDisabled(pkg)) return;
             mRuntime.onSystemMetadataChanged(pkg, metadata);
@@ -230,6 +223,7 @@ public final class SystemPlayStateListener {
 
         @Override
         public void onSessionDestroyed() {
+            if (!isCurrent()) return;
             String pkg = mController.getPackageName();
             if (pkg == null || mRuntime.isSystemPlayStateListenerDisabled(pkg)) return;
             mRuntime.onSystemSessionDestroyed(pkg);

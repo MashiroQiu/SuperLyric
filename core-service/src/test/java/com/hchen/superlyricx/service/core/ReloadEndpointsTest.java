@@ -99,6 +99,8 @@ class ReloadEndpointsTest {
         when(listener.asBinder()).thenReturn(binder);
         when(binder.isBinderAlive()).thenReturn(true);
         when(binder.queryLocalInterface(anyString())).thenReturn(listener);
+        // A dying listener can lose its link before the old service detaches.
+        when(binder.unlinkToDeath(any(), eq(0))).thenThrow(new java.util.NoSuchElementException());
         assertEquals(FrameBroadcaster.REGISTER_OK, first.register(listener, 1000, 42, "com.android.systemui"));
         try (var bundles = mockConstruction(Bundle.class)) {
             Bundle state = first.retire();

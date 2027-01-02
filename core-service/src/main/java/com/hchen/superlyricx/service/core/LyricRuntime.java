@@ -813,10 +813,27 @@ public final class LyricRuntime {
         long duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION);
         long artHash = ArtHashExtractor.hashOf(metadata);
 
-        cancelPendingStop(packageName);
         long positionMs;
         synchronized (mLock) {
             Session session = getOrCreateSessionLocked(packageName);
+            // The universal engine handles one player at a time. Late metadata from
+            // an idle session must not replace the playing session's lookup.
+            String active = mActivePublisher;
+            if (active != null && !active.equals(packageName) && !isNativePublisher(packageName)) {
+                Session current = mSessions.get(active);
+                if (current != null && current.isPlaying()) {
+                    // A different song must not be replayed from the background player's cache.
+                    if (session.lyric != null && !session.nativePublished && !PublishGuard.matches(
+                        title, duration, session.title != null ? session.title : session.lyric.getTitle(),
+                        session.durationMs > 0 ? session.durationMs : session.lyric.getDuration())) {
+                        session.lyric = null;
+                        session.fullLyric = false;
+                        session.positionMs = 0L;
+                    }
+                    return;
+                }
+            }
+            cancelPendingStop(packageName);
             session.title = title;
             session.durationMs = Math.max(0L, duration);
             evidence(packageName).record();
@@ -869,7 +886,25 @@ public final class LyricRuntime {
         mUniversalEngine.onMediaSnapshot(snap);
     }
 
+    // A controller read describes the current state. It is not a live stop event.
+    void onSystemSessionSynced(@NonNull String packageName, @Nullable PlaybackState state,
+                               @Nullable MediaMetadata metadata) {
+        if (state != null) applyPlaybackState(packageName, state, true);
+        // Re-reading the same metadata must not cancel a genuine stop confirmation.
+        if (metadata == null || mPendingStopReasons.containsKey(packageName)) return;
+        onSystemMetadataChanged(packageName, metadata);
+    }
+
     public void onSystemPlaybackStateChanged(@NonNull String packageName, @NonNull PlaybackState state) {
+        applyPlaybackState(packageName, state, false);
+    }
+
+    private static boolean terminal(int state) {
+        return state == PlaybackState.STATE_STOPPED || state == PlaybackState.STATE_ERROR;
+    }
+
+    private void applyPlaybackState(@NonNull String packageName, @NonNull PlaybackState state,
+                                    boolean snapshot) {
         if (mRetired) return;
         if (packageName.isEmpty()
             || isSystemPlayStateListenerDisabled(packageName)
@@ -879,20 +914,26 @@ public final class LyricRuntime {
             + " pos=" + state.getPosition() + "ms speed=" + state.getPlaybackSpeed()
             + " updated=" + state.getLastPositionUpdateTime());
 
-        boolean notifyLyric = false;
         Lyric lyricToNotify = null;
         boolean stopPrevious = false;
         String previousPublisher = null;
         boolean notifyResumed = false;
+        boolean refreshMetadata = false;
 
         synchronized (mLock) {
             Session session = getOrCreateSessionLocked(packageName);
+            int previous = session.playbackState == null ? PlaybackState.STATE_NONE : session.playbackState.getState();
+            boolean wasInactive = previous == PlaybackState.STATE_NONE || terminal(previous);
+            boolean statusOnly = terminal(state.getState()) && (snapshot || wasInactive);
+            if (terminal(state.getState())) session.replayOnPlay = true;
             session.playbackState = state;
-            applyStopSignalLocked(packageName, state.getState());
+            if (!statusOnly) applyStopSignalLocked(packageName, state.getState());
 
             switch (state.getState()) {
                 case PlaybackState.STATE_PLAYING -> {
                     notifyResumed = true;
+                    refreshMetadata = !snapshot && previous != PlaybackState.STATE_PLAYING
+                        && session.lyric == null && !isNativePublisher(packageName);
                     if (!TextUtils.equals(mActivePublisher, packageName)) {
                         String prev = mActivePublisher;
                         mActivePublisher = packageName;
@@ -902,7 +943,6 @@ public final class LyricRuntime {
                                 mTracker.setLyrics(session.lyric);
                                 mTracker.onPlaybackStateChanged(state);
                             }
-                            notifyLyric = true;
                             lyricToNotify = session.lyric;
                         } else {
                             mTracker.setLyrics(null);
@@ -911,9 +951,15 @@ public final class LyricRuntime {
                                 stopPrevious = true;
                             }
                         }
-                    } else if (session.fullLyric) {
-                        mTracker.onPlaybackStateChanged(state);
+                    } else {
+                        if (session.fullLyric) mTracker.onPlaybackStateChanged(state);
+                        // After a cold/stopped start the receiver may not have a document.
+                        // Ordinary pause/resume only needs the clock update.
+                        if ((wasInactive || session.replayOnPlay) && session.lyric != null) {
+                            lyricToNotify = session.lyric;
+                        }
                     }
+                    session.replayOnPlay = false;
                 }
                 case PlaybackState.STATE_PAUSED -> {
                     if (TextUtils.equals(mActivePublisher, packageName) && session.fullLyric) {
@@ -921,8 +967,12 @@ public final class LyricRuntime {
                     }
                     mUniversalEngine.onPlaybackPausedOrStopped(packageName);
                 }
-                case PlaybackState.STATE_STOPPED, PlaybackState.STATE_ERROR ->
-                    mUniversalEngine.onPlaybackPausedOrStopped(packageName);
+                case PlaybackState.STATE_STOPPED, PlaybackState.STATE_ERROR -> {
+                    if (TextUtils.equals(mActivePublisher, packageName) && session.fullLyric) {
+                        mTracker.onPlaybackStateChanged(state);
+                    }
+                    if (!wasInactive) mUniversalEngine.onPlaybackPausedOrStopped(packageName);
+                }
                 case PlaybackState.STATE_NONE -> {
                 }
                 default -> {
@@ -936,13 +986,14 @@ public final class LyricRuntime {
         if (stopPrevious && previousPublisher != null) {
             notifyStop(previousPublisher, StopReason.STOPPED);
         }
-        if (notifyLyric && lyricToNotify != null) {
+        if (lyricToNotify != null) {
             notifyFullActiveSnapshot(packageName, lyricToNotify);
+        } else {
+            broadcastStateFrame(packageName);
         }
-        if (notifyResumed) {
-            mUniversalEngine.onPlaybackResumed(packageName);
-        }
-        broadcastStateFrame(packageName);
+        if (notifyResumed) mUniversalEngine.onPlaybackResumed(packageName);
+        SystemPlayStateListener listener = mPlayStateListener;
+        if (refreshMetadata && listener != null) listener.syncCurrentStateForPackage(packageName);
     }
 
     public void onSystemSessionDestroyed(@NonNull String packageName) {
@@ -1196,7 +1247,7 @@ public final class LyricRuntime {
         byte[] frame;
         synchronized (mLock) {
             Session session = mSessions.get(packageName);
-            if (session == null || session.lyric == null) return;
+            if (session == null || session.lyric != lyric || !packageName.equals(mActivePublisher)) return;
             fullSource = session.fullLyric;
             index = fullSource ? mTracker.indexNow() : 0;
             position = fullSource ? Math.max(0L, mTracker.positionNow()) : session.positionMs;
@@ -1557,6 +1608,8 @@ public final class LyricRuntime {
         volatile long lastActiveTime;
         volatile int publishingPid;
         volatile boolean nativePublished;
+        // A restart may pass through CONNECTING or BUFFERING before PLAYING.
+        boolean replayOnPlay;
 
         Session(@NonNull String packageName) {
             this.packageName = packageName;
@@ -1578,6 +1631,7 @@ public final class LyricRuntime {
             positionMs = 0L;
             playbackState = null;
             nativePublished = false;
+            replayOnPlay = false;
         }
     }
 }
