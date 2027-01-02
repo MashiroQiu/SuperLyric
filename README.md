@@ -1,3 +1,24 @@
+## SuperLyricX 1.0.0 R3 · 播放恢复修复
+
+[下载 R3 签名 APK](https://github.com/MashiroQiu/SuperLyric/raw/refs/heads/apk-20261111-paired/SuperLyricX-1.0.0-api102-r3-R8-20270102.apk) · 5.50 MB · [源码](https://github.com/MashiroQiu/SuperLyric/commit/a8210f9a82260de4d979d758b17cafbe054d83b2)
+
+使用 SuperLyricX R2 的用户可以直接覆盖安装，词幕 XY23 无需更新。首次从旧版迁移请先禁用旧 SuperLyric，并按[配套安装说明](https://github.com/MashiroQiu/SuperLyric/releases/tag/slx-api102-r8-20270101)设置作用域后重启。
+
+### 这次改了什么
+
+- 参考[旧版 R10](https://github.com/MashiroQiu/SuperLyric/commit/67ebae2ebabbd92926dd9c1a0624d7fdf79b84be)，区分读取到的停止状态和实时停止事件。首次同步或重复读取停止状态不会触发延迟清除。正常停止和会话结束仍会清理。
+- 停止后重新播放时补发缓存的完整歌词，兼容中途缓冲。普通暂停后继续播放只需更新进度。
+- 其他播放器仍在播放时，后台播放器迟到的曲目信息不会抢占当前歌词查询。切回时若识别出歌曲已变更，会请求最新信息。
+- 保留 API 102 热重载、R8 及资源裁剪。验证了 Binder 死亡监听已被解除时的重载交接。
+
+### 验证
+
+R2 在两项新测试中复现了错误清空和只发送进度的问题。R3 共 109 项 JVM 测试通过，已核验签名、热重载入口与插件入口。尚未在实体手机验证。建议测试开机直接播放、A 暂停后播放 B、B 直接打断 A、切回 A，以及暂停后恢复。
+
+SHA-256 `b4bd1b8d4be51dc79f3fbf100d17cf9ed9614adc34c60f3ce343f6a168694052`
+
+---
+
 ## SuperLyricX R2 与词幕 XY23 · R8 精简版
 
 - [SuperLyricX-1.0.0-api102-r2-R8-20270101.apk](https://github.com/MashiroQiu/SuperLyric/raw/refs/heads/apk-20261111-paired/SuperLyricX-1.0.0-api102-r2-R8-20270101.apk) · 34.00 MB → 5.50 MB，减少 83.8% · 源码 [`71f8c5d`](https://github.com/MashiroQiu/SuperLyric/commit/71f8c5d85c0dc15b01d15ef2e69c2b9afa970e46)
