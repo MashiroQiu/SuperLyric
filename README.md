@@ -1,3 +1,21 @@
+## SuperLyricX 1.0.0 R4 · 多播放器歌词恢复
+
+[下载 R4 签名 APK](https://github.com/MashiroQiu/SuperLyric/raw/refs/heads/apk-20261111-paired/SuperLyricX-1.0.0-api102-r4-R8-20270102.apk) · 5.50 MB · [源码](https://github.com/MashiroQiu/SuperLyric/commit/bb82b26767d9ed4a9b2688bf6a2a264a0979029e)
+
+R3 可以直接覆盖安装，保留 API 102、热重载和 R8 裁剪。词幕 XY23 仍兼容。播放器的同时播放设置可以保留。
+
+- 最后开始播放的会话优先。当前播放器暂停、停止或结束会话时，把歌词交还给仍在播放的上一款播放器。后台进度、短暂缓冲和重复同步不再抢占歌词。
+- 为当前选中的 APP_HOOK 插件保留最多六份近期成功返回的歌词。核对包名、插件、歌名、歌手、时长及可用的专辑和媒体 ID，命中后直接恢复。新提交可替换缓存。未命中仍执行原有插件策略，未增加联网重试或录音。
+- 按系统会话标识保留已有监听，减少重复读取和完整歌词传输。进度线程按下一行时间调度，暂停及最后一行后取消定时任务。
+
+### 验证
+
+121 项 JVM 测试通过，已核验签名、API 102、热重载及插件入口。模拟 90 秒间奏只安排一次换行回调，连续 100 次会话列表更新未重复注册同一会话。尚未在实体手机测量耗电和温度。插件从未返回有效歌词或会话已清理时，无法从这份内存缓存恢复。
+
+SHA-256 `b4245ef7939946ef11642bd99ac076de4ec84a91c0eb072949f727ac01372e4d`
+
+---
+
 ## SuperLyricX 1.0.0 R3 · 播放恢复修复
 
 [下载 R3 签名 APK](https://github.com/MashiroQiu/SuperLyric/raw/refs/heads/apk-20261111-paired/SuperLyricX-1.0.0-api102-r3-R8-20270102.apk) · 5.50 MB · [源码](https://github.com/MashiroQiu/SuperLyric/commit/a8210f9a82260de4d979d758b17cafbe054d83b2)
